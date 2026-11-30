@@ -17,7 +17,7 @@ Get the latest zip from [Releases](../../releases), extract the **entire** zip i
 ## What's different from melonDS
 
 - **Double Shot:** stream the bottom screen to a Windows handheld, with touch, motion, rumble, microphone and DSi camera routing, controller mapping and audio on both the PC and the handheld. See [DOUBLE-SHOT.md](DOUBLE-SHOT.md).
-- **Private rooms:** System > Multiplayer > Private Room connects directly by IP address and a shared passphrase. Choose Wii–DS (with a matching Dolphin Wii–DS Link build), DS–DS for two players with separate game copies, or DS Download Play for single-card play. See [WII-DS.md](WII-DS.md).
+- **Private rooms:** System > Multiplayer > Private Room connects directly by IP address and a shared passphrase. Choose Wii–DS (with a matching DolphinX Wii–DS Link build), DS–DS for two players with separate game copies, or DS Download Play for single-card play. See [WII-DS.md](WII-DS.md).
 - Individual input mapping controls, with L2/R2 triggers available to hotkeys.
 - Saved fullscreen placement, bottom-screen rotation that keeps touch aligned, and opaque black fullscreen menus.
 - Direct launch of installed DSiWare titles.

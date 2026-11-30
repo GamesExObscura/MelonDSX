@@ -23,7 +23,7 @@
    </size>
   </property>
   <property name="windowTitle">
-   <string>About melonDS</string>
+   <string>About melonDSX</string>
   </property>
   <property name="modal">
    <bool>false</bool>
@@ -108,7 +108,7 @@
           </font>
          </property>
          <property name="text">
-          <string>melonDS</string>
+          <string>melonDSX</string>
          </property>
         </widget>
        </item>

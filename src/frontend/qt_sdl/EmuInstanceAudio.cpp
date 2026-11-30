@@ -23,6 +23,7 @@
 #include "main.h"
 
 #include "mic_blow.h"
+#include "DoubleShot.h"
 
 using namespace melonDS;
 
@@ -40,6 +41,20 @@ void EmuInstance::audioInit()
     audioSyncCond = SDL_CreateCond();
     audioSyncLock = SDL_CreateMutex();
 
+    audioOpenOutput();
+
+    micStarted = false;
+    micDevice = 0;
+    micWavBuffer = nullptr;
+    micBuffer = nullptr;
+
+    micLock = SDL_CreateMutex();
+
+    setupMicInputData();
+}
+
+void EmuInstance::audioOpenOutput()
+{
     audioFreq = 48000; // TODO: make both of these configurable?
     audioBufSize = 512;
 
@@ -66,16 +81,20 @@ void EmuInstance::audioInit()
     }
 
     audioSampleFrac = 0;
-
-    micStarted = false;
-    micDevice = 0;
-    micWavBuffer = nullptr;
-    micBuffer = nullptr;
-
-    micLock = SDL_CreateMutex();
-
-    setupMicInputData();
 }
+
+#ifdef _WIN32
+void EmuInstance::borrowAudioForHostedDownload(bool borrow)
+{
+    if (borrow)
+    {
+        if (audioDevice) SDL_CloseAudioDevice(audioDevice);
+        audioDevice = 0;
+    }
+    else if (!audioDevice)
+        audioOpenOutput();
+}
+#endif
 
 void EmuInstance::audioDeInit()
 {
@@ -164,9 +183,11 @@ void EmuInstance::audioCallback(void* data, Uint8* stream, int len)
     SDL_CondSignal(inst->audioSyncCond);
     SDL_UnlockMutex(inst->audioSyncLock);
 
+    const bool remote = DoubleShot::Owns(inst) && DoubleShot::Connected();
     if ((num_in < 1) || inst->audioMuted)
     {
         memset(stream, 0, len*sizeof(s16)*2);
+        if(remote) DoubleShot::Audio(reinterpret_cast<s16*>(stream),len,inst->audioFreq);
         return;
     }
 
@@ -175,6 +196,13 @@ void EmuInstance::audioCallback(void* data, Uint8* stream, int len)
         s16* samples = (s16*) stream;
         for (int i = 0; i < num_in * 2; i++)
             samples[i] = ((s32) samples[i] * inst->audioVolume) >> 8;
+    }
+
+    if(remote)
+    {
+        // The peer runs on the output-device clock, not the variable number of
+        // SPU samples consumed for FPS correction. Send a full callback period.
+        DoubleShot::Audio(reinterpret_cast<s16*>(stream),num_in,inst->audioFreq,len);
     }
 
     int margin = 6;
@@ -363,6 +391,8 @@ void EmuInstance::setupMicInputData()
 
 int EmuInstance::micReadInput(s16* data, int maxlength)
 {
+    if (DoubleShot::Owns(this) && DoubleShot::Microphone(data, maxlength))
+        return maxlength;
     int type = micInputType;
     if ((type == micInputType_External) && (micExtBufferCount == 0))
         return 0;

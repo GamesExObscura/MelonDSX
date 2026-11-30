@@ -21,9 +21,9 @@
 #include <stdlib.h>
 #include <inttypes.h>
 #include <iostream>
-#include <fstream>
 #include <filesystem>
 #include <regex>
+#include <QSaveFile>
 #include "toml/toml.hpp"
 
 #include "Platform.h"
@@ -101,6 +101,7 @@ DefaultList<bool> DefaultBools =
     {"LimitFPS", true},
     {"Instance*.Window*.ShowOSD", true},
     {"Emu.DirectBoot", true},
+    {"Slot2Startup.ShowPrompt", true},
     {"Instance*.DS.Battery.LevelOkay", true},
     {"Instance*.DSi.Battery.Charging", true},
 #ifdef JIT_ENABLED
@@ -111,6 +112,10 @@ DefaultList<bool> DefaultBools =
 #endif
 #endif
     {"DSi.DSP.HLE", true},
+    {"Instance*.Input.UseStandardGamepad", true},
+    {"Instance*.WiiDS.Enabled", false},
+    {"Instance*.WiiDS.Automatic", false},
+    {"Instance*.WiiDS.Diagnostics", false},
 };
 
 DefaultList<std::string> DefaultStrings =
@@ -657,6 +662,10 @@ toml::value& Table::ResolvePath(const std::string& path)
         tmp = tmp.substr(sep+1);
     }
 
+    // Accessors can add scalar settings to tables that were implicit in the file.
+    if (ret->is_table() && ret->as_table_fmt().fmt == toml::table_format::implicit)
+        ret->as_table_fmt().fmt = toml::table_format::multiline;
+
     return (*ret)[tmp];
 }
 
@@ -808,14 +817,23 @@ bool Load()
 
 void Save()
 {
-    auto cfgpath = Platform::GetLocalFilePath(kConfigFile);
-    if (!Platform::CheckFileWritable(cfgpath))
-        return;
-
-    std::ofstream file;
-    file.open(std::filesystem::u8path(cfgpath), std::ofstream::out | std::ofstream::trunc);
-    file << RootTable;
-    file.close();
+    const auto cfgpath = Platform::GetLocalFilePath(kConfigFile);
+    try
+    {
+        const auto contents = toml::format(RootTable);
+        QSaveFile file(QString::fromStdString(cfgpath));
+        if (file.open(QIODevice::WriteOnly) &&
+            file.write(contents.data(), static_cast<qint64>(contents.size())) ==
+                static_cast<qint64>(contents.size()) &&
+            file.commit())
+            return;
+        Platform::Log(Platform::LogLevel::Error, "Could not save settings to %s: %s\n",
+                      cfgpath.c_str(), file.errorString().toUtf8().constData());
+    }
+    catch (const toml::serialization_error& error)
+    {
+        Platform::Log(Platform::LogLevel::Error, "Could not serialize settings: %s\n", error.what());
+    }
 }
 
 

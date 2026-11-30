@@ -90,6 +90,16 @@
         </property>
        </widget>
       </item>
+      <item>
+       <widget class="QCheckBox" name="cbSlot2StartupPrompt">
+        <property name="text">
+         <string>Show Slot-2 startup prompt</string>
+        </property>
+        <property name="toolTip">
+         <string>Ask whether to choose a GBA game before starting a dual-slot title. Accessory presets still load when this is unchecked.</string>
+        </property>
+       </widget>
+      </item>
      </layout>
     </widget>
    </item>

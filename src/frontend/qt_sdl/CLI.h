@@ -19,7 +19,6 @@
 #ifndef CLI_H
 #define CLI_H
 
-#include <QApplication>
 #include <QStringList>
 
 #include <optional>
@@ -34,9 +33,11 @@ struct CommandLineOptions
     std::optional<QString> gbaRomArchivePath;
     bool fullscreen;
     bool boot;
+    std::optional<bool> wiiDS;
+    quint32 dsiTitle = 0;
 };
 
-extern CommandLineOptions* ManageArgs(QApplication& melon);
+extern CommandLineOptions* ManageArgs(const QStringList& arguments);
 
 }
 

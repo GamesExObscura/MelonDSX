@@ -17,9 +17,16 @@
 */
 
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QKeyEvent>
 #include <QDebug>
+#include <QSignalBlocker>
+#include <QTimer>
+#include <QToolButton>
+#include <QScrollArea>
+
+#include <algorithm>
 
 #include <SDL2/SDL.h>
 
@@ -36,6 +43,25 @@ InputConfigDialog* InputConfigDialog::currentDlg = nullptr;
 
 const int dskeyorder[12] = {0, 1, 10, 11, 5, 4, 6, 7, 9, 8, 2, 3};
 const char* dskeylabels[12] = {"A", "B", "X", "Y", "Left", "Right", "Up", "Down", "L", "R", "Select", "Start"};
+
+template<typename MapButton>
+static QWidget* mappingWithClear(MapButton* button, const QString& label)
+{
+    auto* row = new QWidget;
+    auto* layout = new QHBoxLayout(row);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(4);
+    layout->addWidget(button, 1);
+
+    auto* clear = new QToolButton(row);
+    clear->setText(InputConfigDialog::tr("Clear"));
+    const auto description = InputConfigDialog::tr("Clear mapping for %1").arg(label);
+    clear->setToolTip(description);
+    clear->setAccessibleName(description);
+    layout->addWidget(clear);
+    QObject::connect(clear, &QToolButton::clicked, button, &MapButton::clearMapping);
+    return row;
+}
 
 InputConfigDialog::InputConfigDialog(QWidget* parent) : QDialog(parent), ui(new Ui::InputConfigDialog)
 {
@@ -76,25 +102,13 @@ InputConfigDialog::InputConfigDialog(QWidget* parent) : QDialog(parent), ui(new 
     populatePage(ui->tabAddons, hk_addons_labels, addonsKeyMap, addonsJoyMap);
     populatePage(ui->tabHotkeysGeneral, hk_general_labels, hkGeneralKeyMap, hkGeneralJoyMap);
 
-    joystickID = instcfg.GetInt("JoystickID");
-
-    int njoy = SDL_NumJoysticks();
-    if (njoy > 0)
-    {
-        for (int i = 0; i < njoy; i++)
-        {
-            const char* name = SDL_JoystickNameForIndex(i);
-            ui->cbxJoystick->addItem(QString(name));
-        }
-        ui->cbxJoystick->setCurrentIndex(joystickID);
-    }
-    else
-    {
-        ui->cbxJoystick->addItem("(no joysticks available)");
-        ui->cbxJoystick->setEnabled(false);
-    }
-
+    joystickID = std::max(0, emuInstance->getJoystickID());
+    ui->chkUseStandardGamepad->setChecked(instcfg.GetBool("Input.UseStandardGamepad"));
     setupKeypadPage();
+    refreshJoysticks();
+    auto* refreshTimer = new QTimer(this);
+    connect(refreshTimer, &QTimer::timeout, this, &InputConfigDialog::refreshJoysticks);
+    refreshTimer->start(250);
 
     int inst = emuInstance->getInstanceID();
     if (inst > 0)
@@ -117,18 +131,60 @@ void InputConfigDialog::setupKeypadPage()
 
         KeyMapButton* keyMapButtonKey = new KeyMapButton(&keypadKeyMap[i], false);
         JoyMapButton* keyMapButtonJoy = new JoyMapButton(&keypadJoyMap[i], false);
+        const auto label = QString::fromLatin1(dskeylabels[i]);
 
-        pushButtonKey->parentWidget()->layout()->replaceWidget(pushButtonKey, keyMapButtonKey);
-        pushButtonJoy->parentWidget()->layout()->replaceWidget(pushButtonJoy, keyMapButtonJoy);
+        delete pushButtonKey->parentWidget()->layout()->replaceWidget(pushButtonKey,
+            mappingWithClear(keyMapButtonKey, label));
+        delete pushButtonJoy->parentWidget()->layout()->replaceWidget(pushButtonJoy,
+            mappingWithClear(keyMapButtonJoy, label));
 
         delete pushButtonKey;
         delete pushButtonJoy;
-
-        if (ui->cbxJoystick->isEnabled())
-        {
-            ui->stackMapping->setCurrentIndex(1);
-        }
     }
+}
+
+void InputConfigDialog::refreshJoysticks()
+{
+    // SDL's device indices can move while a game is running. Keep the
+    // selected instance across a list refresh whenever it is still attached.
+    const auto selected = ui->cbxJoystick->currentData();
+    std::vector<SDL_JoystickID> instances;
+    QStringList names;
+    SDL_JoystickUpdate();
+    SDL_LockJoysticks();
+    const int count = SDL_NumJoysticks();
+    for (int index = 0; index < count; ++index)
+    {
+        instances.push_back(SDL_JoystickGetDeviceInstanceID(index));
+        const char* name = SDL_JoystickNameForIndex(index);
+        names.append(name ? QString::fromUtf8(name) : tr("Controller %1").arg(index + 1));
+    }
+    SDL_UnlockJoysticks();
+
+    if (instances == joystickInstances && ui->cbxJoystick->count() != 0)
+        return;
+    const bool previouslyEmpty = joystickInstances.empty();
+    joystickInstances = std::move(instances);
+    const QSignalBlocker block(ui->cbxJoystick);
+    ui->cbxJoystick->clear();
+    const bool available = !joystickInstances.empty();
+    ui->cbxJoystick->setEnabled(available);
+    if (!available)
+    {
+        ui->cbxJoystick->addItem(tr("No controllers detected"));
+        return;
+    }
+
+    for (int index = 0; index < count; ++index)
+        ui->cbxJoystick->addItem(names.at(index), joystickInstances[index]);
+    const int previousIndex = selected.isValid() ? ui->cbxJoystick->findData(selected) : -1;
+    if (previousIndex >= 0)
+        joystickID = previousIndex;
+    ui->cbxJoystick->setPlaceholderText(tr("Selected controller unavailable"));
+    ui->cbxJoystick->setCurrentIndex(joystickID < count ? joystickID : -1);
+    emuInstance->setJoystick(joystickID);
+    if (previouslyEmpty)
+        ui->stackMapping->setCurrentIndex(1);
 }
 
 void InputConfigDialog::populatePage(QWidget* page,
@@ -154,7 +210,7 @@ void InputConfigDialog::populatePage(QWidget* page,
         KeyMapButton* btn = new KeyMapButton(&keymap[i], ishotkey);
 
         group_layout->addWidget(label, i, 0);
-        group_layout->addWidget(btn, i, 1);
+        group_layout->addWidget(mappingWithClear(btn, QString::fromUtf8(labelStr)), i, 1);
         i++;
     }
     group_layout->setRowStretch(labels.size(), 1);
@@ -172,14 +228,22 @@ void InputConfigDialog::populatePage(QWidget* page,
         JoyMapButton* btn = new JoyMapButton(&joymap[i], ishotkey);
 
         group_layout->addWidget(label, i, 0);
-        group_layout->addWidget(btn, i, 1);
+        group_layout->addWidget(mappingWithClear(btn, QString::fromUtf8(labelStr)), i, 1);
         i++;
     }
     group_layout->setRowStretch(labels.size(), 1);
     group->setLayout(group_layout);
     group->setMinimumWidth(275);
 
-    page->setLayout(main_layout);
+    auto* contents = new QWidget;
+    contents->setLayout(main_layout);
+    auto* scroll = new QScrollArea(page);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setWidget(contents);
+    auto* layout = new QVBoxLayout(page);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->addWidget(scroll);
 }
 
 void InputConfigDialog::on_InputConfigDialog_accepted()
@@ -214,6 +278,7 @@ void InputConfigDialog::on_InputConfigDialog_accepted()
     }
 
     instcfg.SetInt("JoystickID", joystickID);
+    instcfg.SetBool("Input.UseStandardGamepad", ui->chkUseStandardGamepad->isChecked());
     Config::Save();
 
     emuInstance->inputLoadConfig();
@@ -241,8 +306,7 @@ void InputConfigDialog::on_btnJoyMapSwitch_clicked()
 
 void InputConfigDialog::on_cbxJoystick_currentIndexChanged(int id)
 {
-    // prevent a spurious change
-    if (ui->cbxJoystick->count() < 2) return;
+    if (id < 0 || !ui->cbxJoystick->itemData(id).isValid()) return;
 
     joystickID = id;
     emuInstance->setJoystick(id);

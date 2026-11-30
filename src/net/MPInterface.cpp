@@ -65,4 +65,27 @@ void MPInterface::Set(MPInterfaceType type)
     CurrentType = type;
 }
 
+#ifdef _WIN32
+void MPInterface::AdoptPrivateLAN(std::unique_ptr<MPInterface> room)
+{
+    Current = std::move(room);
+    CurrentType = MPInterface_LAN;
+}
+
+bool MPInterface::IsPrivateLAN()
+{
+    return CurrentType == MPInterface_LAN && static_cast<LAN&>(*Current).IsPrivate();
+}
+
+MPInterface& MPInterface::GetRadio()
+{
+    if (IsPrivateLAN())
+    {
+        auto& room = static_cast<LAN&>(*Current);
+        if (room.IsHostedDownloadPlay()) return room.HostedRadio();
+    }
+    return *Current;
+}
+#endif
+
 }

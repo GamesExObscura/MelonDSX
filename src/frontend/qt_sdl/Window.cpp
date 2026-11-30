@@ -31,9 +31,19 @@
 #include <QApplication>
 #include <QMessageBox>
 #include <QMenuBar>
+#include <QCursor>
 #include <QMimeDatabase>
 #include <QFileDialog>
+#include <QFile>
 #include <QInputDialog>
+#include <QComboBox>
+#include <QDialogButtonBox>
+#include <QFormLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QPushButton>
+#include <QVBoxLayout>
+#include <QScopeGuard>
 #include <QPaintEvent>
 #include <QPainter>
 #include <QKeyEvent>
@@ -69,6 +79,7 @@
 
 #include "Platform.h"
 #include "Config.h"
+#include "DoubleShot.h"
 #include "version.h"
 #include "Savestate.h"
 #include "MPInterface.h"
@@ -77,9 +88,19 @@
 //#include "main_shaders.h"
 
 #include "EmuInstance.h"
+#include "Slot2ControllerNavigation.h"
+#include "Slot2Startup.h"
+#include "UpdateChecker.h"
+#ifdef _WIN32
+#include "PrivateRoom/QtPrivateRoom.h"
+#include "PrivateRoom/HostedDownloadView.h"
+#include "WiiDSBridge.h"
+#endif
 #include "ArchiveUtil.h"
 #include "CameraManager.h"
 #include "Window.h"
+#include "PianoKeyboard.h"
+#include <utility>
 #include "AboutDialog.h"
 
 using namespace melonDS;
@@ -92,7 +113,7 @@ extern bool camStarted[2];
 
 
 QString NdsRomMimeType = "application/x-nintendo-ds-rom";
-QStringList NdsRomExtensions { ".nds", ".srl", ".dsi", ".ids" };
+QStringList NdsRomExtensions { ".nds", ".srl", ".dsi", ".ids", ".app" };
 
 QString GbaRomMimeType = "application/x-gba-rom";
 QStringList GbaRomExtensions { ".gba", ".agb" };
@@ -259,17 +280,21 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
 
     showOSD = windowCfg.GetBool("ShowOSD");
 
-    setWindowTitle("melonDS " MELONDS_VERSION);
+    setWindowTitle(MELONDS_DISPLAY_NAME " " MELONDS_VERSION);
     setAttribute(Qt::WA_DeleteOnClose);
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_MENU_CHECK"))
+        setAttribute(Qt::WA_DontShowOnScreen);
     setAcceptDrops(true);
     setFocusPolicy(Qt::ClickFocus);
 
-#if QT_VERSION_MAJOR == 6 && WIN32
-    // The "windows11" theme has pretty massive padding around menubar items, this makes Config and Help not fit in a window at 1x screen sizing
-    // So let's reduce the padding a bit.
-    if (QApplication::style()->name() == "windows11")
-        setStyleSheet("QMenuBar::item { padding: 4px 8px; }");
-#endif
+    setStyleSheet(
+        "QMenuBar { background-color: #000000; color: #ffffff; }"
+        "QMenuBar::item { background-color: #000000; padding: 4px 8px; }"
+        "QMenuBar::item:selected, QMenuBar::item:pressed { background-color: #383838; }"
+        "QMenu { background-color: #000000; color: #ffffff; border: 1px solid #666666; }"
+        "QMenu::item:selected { background-color: #383838; }"
+        "QMenu::item:disabled { color: #888888; }"
+        "QMenu::separator { height: 1px; background-color: #555555; margin: 3px 6px; }");
 
     //hasMenu = (!parent);
     hasMenu = true;
@@ -311,6 +336,13 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
             actCurrentGBACart = menu->addAction("GBA slot: " + emuInstance->gbaCartLabel());
             actCurrentGBACart->setEnabled(false);
 
+            actHotSwapGBACart = menu->addAction(tr("Hot swap GBA slot..."));
+            connect(actHotSwapGBACart, &QAction::triggered, this, &MainWindow::onHotSwapGBACart);
+
+            actSlot2StartupPreset = menu->addAction(tr("GBA slot startup preset..."));
+            connect(actSlot2StartupPreset, &QAction::triggered, this, &MainWindow::onSlot2StartupPreset);
+            actSlot2StartupPreset->setEnabled(false);
+
             actInsertGBACart = menu->addAction("Insert ROM cart...");
             connect(actInsertGBACart, &QAction::triggered, this, &MainWindow::onInsertGBACart);
 
@@ -338,6 +370,17 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
                     connect(act, &QAction::triggered, this, &MainWindow::onInsertGBAAddon);
                     actInsertGBAAddon.append(act);
                 }
+
+                auto* pianoMenu = submenu->addMenu(tr("Easy Piano"));
+                act = pianoMenu->addAction(tr("Insert keyboard"));
+                act->setData(GBAAddon_EasyPiano);
+                connect(act, &QAction::triggered, this, &MainWindow::onInsertGBAAddon);
+                actInsertGBAAddon.append(pianoMenu->menuAction());
+
+                actShowPiano = pianoMenu->addAction(tr("Show keyboard window"));
+                actShowPiano->setCheckable(true);
+                actShowPiano->setEnabled(false);
+                connect(actShowPiano, &QAction::triggered, this, &MainWindow::setPianoWindowVisible);
             }
 
             actEjectGBACart = menu->addAction("Eject cart");
@@ -397,6 +440,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
             menu->addSeparator();
 
             actQuit = menu->addAction("Quit");
+            DoubleShot::Install(*menu, *this, *emuInstance);
             connect(actQuit, &QAction::triggered, this, &MainWindow::onQuit);
             actQuit->setShortcut(QKeySequence(QKeySequence::StandardKey::Quit));
         }
@@ -461,6 +505,46 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
 
                 actLANStartClient = submenu->addAction("Join LAN game");
                 connect(actLANStartClient, &QAction::triggered, this, &MainWindow::onLANStartClient);
+#ifdef _WIN32
+                submenu->addSeparator();
+                auto* privateRoom = submenu->addAction(tr("Private Room..."));
+                connect(privateRoom, &QAction::triggered, this, [this] {
+                    WiiDS::ShowPrivateRoom(this, [this](WiiDS::RoomOptions& options) -> QString {
+                        if (MPInterface::IsPrivateLAN())
+                            return tr("Disconnect the DS–DS room before connecting to Dolphin.");
+                        if (emuInstance->getWiiDSLaunchOverride() == false)
+                            return tr("Restart melonDS with Connect to Dolphin enabled.");
+                        const bool active = emuThread->emuIsActive();
+                        auto& config = emuInstance->getLocalConfig();
+                        if (active && !melonDS::WiiDSBridge::IsDiscoverable(emuInstance))
+                            return tr("Stop the DS game before opening a Private Room for the first time.");
+                        if (!melonDS::WiiDSBridge::IsDiscoverable(emuInstance))
+                        {
+                            config.SetBool("WiiDS.Automatic", true);
+                            emuInstance->applyWiiDSSettings();
+                        }
+                        if (!melonDS::WiiDSBridge::BindPrivateRoomPort(emuInstance, options.seat, !active))
+                        {
+                            return active ? tr("Stop the DS game before changing player slots.")
+                                          : tr("The DS radio port is in use. Close the other melonDS instance or choose another slot.");
+                        }
+                        options.radioPort = static_cast<unsigned short>(7065 + options.seat);
+                        return {};
+                    }, [this](bool host, bool hosted) -> QString {
+                        if (emuInstance->getInstanceID() != 0)
+                            return tr("Open the DS–DS room from the first melonDS instance.");
+                        if (MPInterface::GetType() != MPInterface_Local)
+                            return tr("Leave the current multiplayer session before opening a DS–DS room.");
+                        if (WiiDSBridge::IsActive(emuInstance))
+                            return tr("Disconnect the Wii–DS link before opening a DS–DS room.");
+                        if (hosted && host && emuInstance->getConsoleType() != 0)
+                            return tr("Use DS mode to host Download Play.");
+                        if (!lanWarning(host))
+                            return tr("Room setup cancelled.");
+                        return {};
+                    });
+                });
+#endif
 
                 /*submenu->addSeparator();
 
@@ -476,6 +560,13 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         }
         {
             QMenu * menu = menubar->addMenu("View");
+
+            actFullscreen = menu->addAction(tr("Fullscreen"));
+            actFullscreen->setCheckable(true);
+            actFullscreen->setShortcut(Qt::Key_F11);
+            actFullscreen->setAutoRepeat(false);
+            connect(actFullscreen, &QAction::triggered, this, &MainWindow::toggleFullscreen);
+            menu->addSeparator();
 
             {
                 QMenu * submenu = menu->addMenu("Screen size");
@@ -672,6 +763,13 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         }
         {
             QMenu * menu = menubar->addMenu("Help");
+            auto* updates = menu->addAction(tr("Check for updates..."));
+            updates->setObjectName("CheckForUpdates");
+            connect(updates, &QAction::triggered, this, [this] { UpdateChecker::instance().checkManually(this); });
+            connect(&UpdateChecker::instance(), &UpdateChecker::checkingChanged, updates, [updates](bool checking) {
+                updates->setEnabled(!checking);
+                updates->setText(checking ? tr("Checking for updates...") : tr("Check for updates..."));
+            });
             actAbout = menu->addAction("About...");
             connect(actAbout, &QAction::triggered, this, [&]
             {
@@ -681,6 +779,19 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
         }
 
         setMenuBar(menubar);
+
+        fullscreenMenuTimer.setInterval(100);
+        connect(&fullscreenMenuTimer, &QTimer::timeout, this, [this]
+        {
+            if (QApplication::activePopupWidget())
+                return;
+            const auto pointer = mapFromGlobal(QCursor::pos());
+            if (!fullscreenMenu->geometry().adjusted(-4, -8, 4, 4).contains(pointer))
+            {
+                fullscreenMenu->hide();
+                fullscreenMenuTimer.stop();
+            }
+        });
 
         if (localCfg.GetString("Firmware.Username") == "Arisotura")
             actMPNewInstance->setText("Fart");
@@ -693,16 +804,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
     move(frameGeo.topLeft());
 #endif
 
-    std::string geom = windowCfg.GetString("Geometry");
-    if (!geom.empty())
-    {
-        QByteArray raw = QByteArray::fromStdString(geom);
-        QByteArray dec = QByteArray::fromBase64(raw, QByteArray::Base64Encoding | QByteArray::AbortOnBase64DecodingErrors);
-        if (!dec.isEmpty())
-            restoreGeometry(dec);
-        // if the window was closed in fullscreen do not restore this
-        setWindowState(windowState() & ~Qt::WindowFullScreen);
-    }
+    const bool fullscreen = restoreWindowPlacement();
     show();
 
     panel = nullptr;
@@ -715,6 +817,7 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
 
         if (globalCfg.GetInt("Emu.ConsoleType") == 1)
         {
+            actHotSwapGBACart->setEnabled(false);
             actInsertGBACart->setEnabled(false);
             for (auto act: actInsertGBAAddon)
                 act->setEnabled(false);
@@ -786,7 +889,6 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
             actEmuSettings->setEnabled(false);
             actVideoSettings->setEnabled(false);
             actMPSettings->setEnabled(false);
-            actWifiSettings->setEnabled(false);
             actInterfaceSettings->setEnabled(false);
 
 #ifdef __APPLE__
@@ -802,10 +904,38 @@ MainWindow::MainWindow(int id, EmuInstance* inst, QWidget* parent) :
     onUpdateInterfaceSettings();
 
     updateMPInterface(MPInterface::GetType());
+    if (fullscreen)
+        setFullscreen(true);
+
+    if (const auto check=qEnvironmentVariable("DOUBLE_SHOT_MENU_CHECK"); !check.isEmpty())
+    {
+        QTimer::singleShot(800, this, [this,check] {
+            setFullscreen(true);
+            showFullscreenMenuAt(rect(), QPoint(1,0));
+            fullscreenMenuTimer.stop();
+            const auto bar=fullscreenMenu->grab().toImage();
+            auto* menu=fullscreenMenu->actions().front()->menu();
+            const auto popup=menu->grab().toImage();
+            const bool good=!bar.isNull() && !popup.isNull() &&
+                bar.pixelColor(bar.width()-3,bar.height()/2)==QColor(Qt::black) &&
+                popup.pixelColor(3,3)==QColor(Qt::black);
+            const bool saved=bar.save(check+"-bar.png") && popup.save(check+"-dropdown.png");
+            QFile report(check+".txt");
+            if (report.open(QIODevice::WriteOnly))
+                report.write(good&&saved?"PASS opaque black top menu and dropdown\n":"FAIL menu render\n");
+            report.close();
+            QApplication::exit(good&&saved?0:1);
+        });
+    }
 }
 
 MainWindow::~MainWindow()
 {
+    if (auto* keyboard = std::exchange(pianoWindow, nullptr))
+    {
+        keyboard->hide();
+        delete keyboard;
+    }
     if (hasMenu)
     {
         delete[] actScreenAspectTop;
@@ -826,10 +956,85 @@ void MainWindow::saveEnabled(bool enabled)
     enabledSaved = true;
 }
 
+bool MainWindow::restoreWindowPlacement()
+{
+    const auto encoded = QByteArray::fromStdString(windowCfg.GetString("Geometry"));
+    const auto geometry = QByteArray::fromBase64(encoded, QByteArray::AbortOnBase64DecodingErrors);
+    if (!geometry.isEmpty())
+        restoreGeometry(geometry);
+
+    const auto savedState = windowState() & ~Qt::WindowMinimized;
+    const int savedWidth = windowCfg.GetInt("WindowedWidth");
+    const int savedHeight = windowCfg.GetInt("WindowedHeight");
+    if (savedWidth <= 0 || savedHeight <= 0)
+    {
+        // Older settings keep placement and fullscreen together in Qt's geometry data.
+        setWindowState(savedState & ~Qt::WindowFullScreen);
+        return savedState.testFlag(Qt::WindowFullScreen);
+    }
+
+    const auto name = windowCfg.GetQString("MonitorName");
+    const auto serial = windowCfg.GetQString("MonitorSerial");
+    QScreen* monitor = nullptr;
+    for (auto* candidate : QGuiApplication::screens())
+    {
+        if (!serial.isEmpty() && candidate->serialNumber() == serial)
+        {
+            monitor = candidate;
+            break;
+        }
+        if (candidate->name() == name && (serial.isEmpty() || candidate->serialNumber().isEmpty()))
+            monitor = candidate;
+    }
+    if (!monitor)
+        monitor = QGuiApplication::primaryScreen();
+
+    setWindowState(Qt::WindowNoState);
+    if (monitor)
+    {
+        setScreen(monitor);
+        const QRect area = monitor->availableGeometry();
+        const QSize size = QSize(savedWidth, savedHeight).boundedTo(area.size());
+        const int x = std::clamp(windowCfg.GetInt("WindowedX"), 0, area.width() - size.width());
+        const int y = std::clamp(windowCfg.GetInt("WindowedY"), 0, area.height() - size.height());
+        setGeometry(QRect(area.topLeft() + QPoint(x, y), size));
+    }
+    setWindowState(savedState & Qt::WindowMaximized);
+    return windowCfg.GetBool("Fullscreen");
+}
+
+void MainWindow::saveWindowPlacement()
+{
+    windowCfg.SetString("Geometry", saveGeometry().toBase64().toStdString());
+    windowCfg.SetBool("Fullscreen", isFullScreen());
+
+    auto* monitor = screen();
+    const auto windowed = normalGeometry();
+    if (!monitor || !windowed.isValid())
+        return;
+
+    const auto offset = windowed.topLeft() - monitor->availableGeometry().topLeft();
+    windowCfg.SetQString("MonitorName", monitor->name());
+    windowCfg.SetQString("MonitorSerial", monitor->serialNumber());
+    windowCfg.SetInt("WindowedX", offset.x());
+    windowCfg.SetInt("WindowedY", offset.y());
+    windowCfg.SetInt("WindowedWidth", windowed.width());
+    windowCfg.SetInt("WindowedHeight", windowed.height());
+}
+
 void MainWindow::closeEvent(QCloseEvent* event)
 {
+    if (auto* keyboard = std::exchange(pianoWindow, nullptr))
+    {
+        keyboard->hide();
+        delete keyboard;
+    }
+#ifdef _WIN32
+    if (emuInstance && windowID == 0) WiiDS::ClosePrivateRoom(this);
+#endif
     if (emuInstance)
     {
+        saveWindowPlacement();
         if (windowID == 0)
             emuInstance->saveEnabledWindows();
         else
@@ -843,9 +1048,6 @@ void MainWindow::closeEvent(QCloseEvent* event)
 
     if (!emuInstance) return;
 
-    QByteArray geom = saveGeometry();
-    QByteArray enc = geom.toBase64(QByteArray::Base64Encoding);
-    windowCfg.SetString("Geometry", enc.toStdString());
     Config::Save();
 
     emuInstance->deleteWindow(windowID, false);
@@ -900,6 +1102,9 @@ void MainWindow::createScreenPanel()
         panel->show();
     }
     setCentralWidget(panel);
+#ifdef _WIN32
+    if (windowID == 0) panel->installEventFilter(this);
+#endif
 
     if (hasMenu)
         actScreenFiltering->setEnabled(hasOGL);
@@ -909,7 +1114,51 @@ void MainWindow::createScreenPanel()
 
     connect(this, SIGNAL(screenLayoutChange()), panel, SLOT(onScreenLayoutChanged()));
     emit screenLayoutChange();
+#ifdef _WIN32
+    if (hostedDownloadView) setHostedDownloadView(hostedDownloadView);
+#endif
 }
+
+#ifdef _WIN32
+void MainWindow::setHostedDownloadView(QWidget* view)
+{
+    if (hostedDownloadView && hostedDownloadView != view)
+    {
+        hostedDownloadView->hide();
+        hostedDownloadView->removeEventFilter(this);
+    }
+    hostedDownloadView = view;
+    if (view)
+    {
+        view->setGeometry(panel->geometry());
+        view->installEventFilter(this);
+        view->show();
+        view->raise();
+        view->setFocus();
+    }
+    actStop->setEnabled(view || emuThread->emuIsActive());
+}
+
+bool MainWindow::eventFilter(QObject* object, QEvent* event)
+{
+    if (hostedDownloadView && object == panel &&
+        (event->type() == QEvent::Resize || event->type() == QEvent::Move))
+        hostedDownloadView->setGeometry(panel->geometry());
+    if (hostedDownloadView && object == hostedDownloadView && event->type() == QEvent::MouseMove)
+    {
+        auto* mouse = static_cast<QMouseEvent*>(event);
+        if (mouse->buttons() == Qt::NoButton)
+        {
+            const auto* view = static_cast<HostedDownloadView*>(hostedDownloadView);
+            auto bounds = view->ScreenRect();
+            bounds.setHeight(bounds.height() / 2);
+            bounds.translate(view->pos());
+            showFullscreenMenuAt(bounds, view->mapTo(this, mouse->position().toPoint()));
+        }
+    }
+    return QMainWindow::eventFilter(object, event);
+}
+#endif
 
 GL::Context* MainWindow::getOGLContext()
 {
@@ -1029,9 +1278,12 @@ void MainWindow::dropEvent(QDropEvent* event)
     QString errorstr;
     if (isNdsRom)
     {
-        if (!emuThread->bootROM(file, errorstr))
+#ifdef _WIN32
+        WiiDS::StopPrivateRoomFirmware(this);
+#endif
+        if (!bootROMWithSlot2(file, errorstr))
         {
-            QMessageBox::critical(this, "melonDS", errorstr);
+            if (!errorstr.isEmpty()) QMessageBox::critical(this, "melonDS", errorstr);
             return;
         }
 
@@ -1050,6 +1302,7 @@ void MainWindow::dropEvent(QDropEvent* event)
             return;
         }
 
+        emuInstance->slot2StartupManaged = false;
         updateCartInserted(true);
     }
     else
@@ -1057,6 +1310,11 @@ void MainWindow::dropEvent(QDropEvent* event)
         QMessageBox::critical(this, "melonDS", "The file could not be recognized as a DS or GBA ROM.");
         return;
     }
+}
+
+bool MainWindow::isFocused() const
+{
+    return focused || (pianoWindow && pianoWindow->isVisible() && pianoWindow->isActiveWindow());
 }
 
 void MainWindow::focusInEvent(QFocusEvent* event)
@@ -1112,6 +1370,140 @@ bool MainWindow::verifySetup()
     return true;
 }
 
+bool MainWindow::prepareSlot2Startup(const QStringList& file, QString& error, bool explicitGBA)
+{
+    error.clear();
+    if (explicitGBA)
+    {
+        emuInstance->slot2StartupManaged = false;
+        return true;
+    }
+    if (globalCfg.GetInt("Emu.ConsoleType") == 1) return true;
+    const auto game = Slot2Startup::identify(file);
+    if (game.key.isEmpty()) return true; // The normal loader reports malformed/unreadable ROMs.
+    const int configured = Slot2Startup::preset(game);
+    int selection = configured;
+    const bool wantsPrompt = selection == Slot2Startup::AskForGBA ||
+        (selection == Slot2Startup::Automatic && game.dualSlot);
+    const bool ask = wantsPrompt && globalCfg.GetBool("Slot2Startup.ShowPrompt");
+    if (wantsPrompt && !ask && emuInstance->gbaCartType == 0)
+    {
+        // Without the question, retain a GBA game chosen through manual
+        // insertion or a previous launch instead of silently ejecting it.
+        emuInstance->slot2StartupManaged = false;
+        return true;
+    }
+    if (selection == Slot2Startup::Automatic || selection == Slot2Startup::AskForGBA)
+        selection = game.accessory;
+    // Do not alter an existing manually inserted cart for games without a rule.
+    if (!ask && configured == Slot2Startup::Automatic &&
+        game.accessory == Slot2Startup::Empty && !emuInstance->slot2StartupManaged)
+        return true;
+    if (selection == Slot2Startup::KeepInserted)
+    {
+        emuInstance->slot2StartupManaged = false;
+        return true;
+    }
+
+    emuThread->emuPause();
+    const auto resume = qScopeGuard([this] { emuThread->emuUnpause(); });
+    QStringList gba;
+    if (ask)
+    {
+        QDialog dialog(this);
+        dialog.setObjectName("Slot2StartupPrompt");
+        dialog.setWindowTitle(tr("GBA cartridge"));
+        auto* layout = new QVBoxLayout(&dialog);
+        auto* question = new QLabel(tr("Use a GBA cartridge with %1?").arg(game.title), &dialog);
+        question->setWordWrap(true);
+        layout->addWidget(question);
+        auto* explanation = new QLabel(tr("Yes lets you choose a GBA ROM before the DS game starts. Its save is loaded using your usual save settings."), &dialog);
+        explanation->setWordWrap(true);
+        layout->addWidget(explanation);
+        layout->addWidget(new QLabel(tr("D-pad: navigate   A: select   B: cancel launch"), &dialog));
+        auto* buttons = new QDialogButtonBox(QDialogButtonBox::Yes | QDialogButtonBox::No | QDialogButtonBox::Cancel, &dialog);
+        layout->addWidget(buttons);
+        auto* yes = buttons->button(QDialogButtonBox::Yes);
+        auto* no = buttons->button(QDialogButtonBox::No);
+        auto* cancel = buttons->button(QDialogButtonBox::Cancel);
+        no->setDefault(true);
+        no->setFocus(Qt::OtherFocusReason);
+        connect(yes, &QPushButton::clicked, &dialog, [&] {
+            const auto selected = pickROM(true, &dialog);
+            if (selected.isEmpty()) return;
+            gba = selected;
+            dialog.accept();
+        });
+        connect(no, &QPushButton::clicked, &dialog, &QDialog::accept);
+        connect(cancel, &QPushButton::clicked, &dialog, &QDialog::reject);
+        Slot2ControllerNavigation navigation(dialog, *emuInstance, {yes, no, cancel});
+        if (dialog.exec() != QDialog::Accepted) return false;
+    }
+
+    bool okay;
+    if (!gba.isEmpty()) okay = emuThread->insertCart(gba, true, error);
+    else if (selection > 0) okay = emuThread->insertGBAAddon(selection, error);
+    else okay = emuThread->ejectGBACart(error);
+    if (!okay) return false;
+    emuInstance->slot2StartupManaged = true;
+    updateCartInserted(true);
+    return true;
+}
+
+bool MainWindow::bootROMWithSlot2(const QStringList& file, QString& error, bool explicitGBA)
+{
+    if (!prepareSlot2Startup(file, error, explicitGBA)) return false;
+    if (!emuThread->bootROM(file, error)) return false;
+    emuInstance->doOnAllWindows([&file](MainWindow* win) { win->currentROM = file; });
+    return true;
+}
+
+void MainWindow::onSlot2StartupPreset()
+{
+    if (currentROM.isEmpty() || globalCfg.GetInt("Emu.ConsoleType") == 1) return;
+    const auto game = Slot2Startup::identify(currentROM);
+    if (game.key.isEmpty()) return;
+    emuThread->emuPause();
+    const auto resume = qScopeGuard([this] { emuThread->emuUnpause(); });
+    QDialog dialog(this);
+    dialog.setObjectName("Slot2StartupPreset");
+    dialog.setWindowTitle(tr("GBA slot startup preset"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(new QLabel(game.title, &dialog));
+    auto* automatic = new QLabel(game.dualSlot ? tr("Automatic: ask whether to use a GBA cartridge.") :
+        game.accessory > 0 ? tr("Automatic: %1.").arg(emuInstance->gbaAddonName(game.accessory)) :
+        tr("No automatic accessory is assigned to this game."), &dialog);
+    automatic->setWordWrap(true);
+    layout->addWidget(automatic);
+    auto* choice = new QComboBox(&dialog);
+    choice->setObjectName("slot2StartupChoice");
+    choice->addItem(tr("Automatic"), Slot2Startup::Automatic);
+    choice->addItem(tr("Empty slot"), Slot2Startup::Empty);
+    choice->addItem(tr("Ask for a GBA cartridge"), Slot2Startup::AskForGBA);
+    choice->addItem(tr("Keep manually inserted cartridge"), Slot2Startup::KeepInserted);
+    for (int addon = GBAAddon_RAMExpansion; addon <= GBAAddon_EasyPiano; ++addon)
+        choice->addItem(emuInstance->gbaAddonName(addon), addon);
+    choice->setCurrentIndex(choice->findData(Slot2Startup::preset(game)));
+    layout->addWidget(choice);
+    auto* note = new QLabel(tr("Remembered for this DS game. Takes effect on its next launch, including launches from a frontend."), &dialog);
+    note->setWordWrap(true);
+    layout->addWidget(note);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    auto* save = buttons->button(QDialogButtonBox::Save);
+    connect(save, &QPushButton::clicked, &dialog, [&] {
+        Slot2Startup::savePreset(game, choice->currentData().toInt());
+        dialog.accept();
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    layout->addWidget(new QLabel(tr("D-pad: navigate   A: select   B: cancel   X: save"), &dialog));
+    QPushButton unusedBrowse(&dialog);
+    unusedBrowse.hide();
+    Slot2ControllerNavigation navigation(dialog, *emuInstance, *choice, unusedBrowse, *save,
+        *buttons->button(QDialogButtonBox::Cancel));
+    dialog.exec();
+}
+
 bool MainWindow::preloadROMs(QStringList file, QStringList gbafile, bool boot)
 {
     QString errorstr;
@@ -1141,19 +1533,25 @@ bool MainWindow::preloadROMs(QStringList file, QStringList gbafile, bool boot)
     {
         if (boot)
         {
-            if (!emuThread->bootROM(file, errorstr))
+            if (!bootROMWithSlot2(file, errorstr, gbaloaded))
             {
-                QMessageBox::critical(this, "melonDS", errorstr);
+                if (!errorstr.isEmpty()) QMessageBox::critical(this, "melonDS", errorstr);
                 return false;
             }
         }
         else
         {
+            if (!prepareSlot2Startup(file, errorstr, gbaloaded))
+            {
+                if (!errorstr.isEmpty()) QMessageBox::critical(this, "melonDS", errorstr);
+                return false;
+            }
             if (!emuThread->insertCart(file, false, errorstr))
             {
                 QMessageBox::critical(this, "melonDS", errorstr);
                 return false;
             }
+            emuInstance->doOnAllWindows([&file](MainWindow* win) { win->currentROM = file; });
         }
         
         recentFileList.removeAll(file.join("|"));
@@ -1177,7 +1575,7 @@ bool MainWindow::preloadROMs(QStringList file, QStringList gbafile, bool boot)
     return true;
 }
 
-QStringList MainWindow::splitArchivePath(const QString& filename, bool useMemberSyntax)
+QStringList MainWindow::splitArchivePath(const QString& filename, bool useMemberSyntax, QWidget* dialogParent)
 {
     if (filename.isEmpty()) return {};
 
@@ -1222,7 +1620,7 @@ QStringList MainWindow::splitArchivePath(const QString& filename, bool useMember
     if (SupportedArchiveByExtension(filename)
         || SupportedArchiveByMimetype(QMimeDatabase().mimeTypeForFile(filename)))
     {
-        const QString subfile = pickFileFromArchive(filename);
+        const QString subfile = pickFileFromArchive(filename, dialogParent);
         if (subfile.isEmpty())
             return {};
 
@@ -1233,7 +1631,7 @@ QStringList MainWindow::splitArchivePath(const QString& filename, bool useMember
     return { filename };
 }
 
-QString MainWindow::pickFileFromArchive(QString archiveFileName)
+QString MainWindow::pickFileFromArchive(QString archiveFileName, QWidget* dialogParent)
 {
     QVector<QString> archiveROMList = Archive::ListArchive(archiveFileName);
 
@@ -1269,7 +1667,7 @@ QString MainWindow::pickFileFromArchive(QString archiveFileName)
 
     bool ok;
     const QString toLoad = QInputDialog::getItem(
-        this, "melonDS",
+        dialogParent ? dialogParent : this, "melonDS",
         "This archive contains multiple files. Select which ROM you want to load.",
         archiveROMList.toList(), 0, false, &ok
     );
@@ -1281,7 +1679,7 @@ QString MainWindow::pickFileFromArchive(QString archiveFileName)
     return QString();
 }
 
-QStringList MainWindow::pickROM(bool gba)
+QStringList MainWindow::pickROM(bool gba, QWidget* dialogParent)
 {
     emuThread->emuPause();
 
@@ -1304,9 +1702,10 @@ QStringList MainWindow::pickROM(bool gba)
     extraFilters += ";;All files (*.*)";
 
     const QString filename = QFileDialog::getOpenFileName(
-        this, "Open " + console + " ROM",
+        dialogParent ? dialogParent : this, "Open " + console + " ROM",
         globalCfg.GetQString("LastROMFolder"),
-        "All supported files (*" + allROMs + ")" + extraFilters
+        "All supported files (*" + allROMs + ")" + extraFilters, nullptr,
+        dialogParent ? QFileDialog::DontUseNativeDialog : QFileDialog::Options{}
     );
 
     if (filename.isEmpty())
@@ -1316,7 +1715,7 @@ QStringList MainWindow::pickROM(bool gba)
     }
 
     globalCfg.SetQString("LastROMFolder", QFileInfo(filename).dir().path());
-    auto ret = splitArchivePath(filename, false);
+    auto ret = splitArchivePath(filename, false, dialogParent);
     emuThread->emuUnpause();
     return ret;
 }
@@ -1330,8 +1729,9 @@ void MainWindow::updateCartInserted(bool gba)
         inserted = emuInstance->gbaCartInserted() && (emuInstance->getConsoleType() == 0);
         label = "GBA slot: " + emuInstance->gbaCartLabel();
 
-        emuInstance->doOnAllWindows([=](MainWindow* win)
+        emuInstance->doOnAllWindows([inserted, label](MainWindow* win)
         {
+            win->updatePianoMenu();
             if (!win->hasMenu) return;
             win->actCurrentGBACart->setText(label);
             win->actEjectGBACart->setEnabled(inserted);
@@ -1351,6 +1751,8 @@ void MainWindow::updateCartInserted(bool gba)
             win->actEnableCheats->setEnabled(inserted);
             win->actSetupCheats->setEnabled(inserted);
             win->actROMInfo->setEnabled(inserted);
+            win->actSlot2StartupPreset->setEnabled(inserted && !win->currentROM.isEmpty() &&
+                win->globalCfg.GetInt("Emu.ConsoleType") == 0);
             win->actRAMInfo->setEnabled(inserted);
         });
     }
@@ -1365,10 +1767,13 @@ void MainWindow::onOpenFile()
     if (file.isEmpty())
         return;
 
+#ifdef _WIN32
+    WiiDS::StopPrivateRoomFirmware(this);
+#endif
     QString errorstr;
-    if (!emuThread->bootROM(file, errorstr))
+    if (!bootROMWithSlot2(file, errorstr))
     {
-        QMessageBox::critical(this, "melonDS", errorstr);
+        if (!errorstr.isEmpty()) QMessageBox::critical(this, "melonDS", errorstr);
         return;
     }
 
@@ -1478,10 +1883,13 @@ void MainWindow::onClickRecentFile()
     if (file.isEmpty())
         return;
 
+#ifdef _WIN32
+    WiiDS::StopPrivateRoomFirmware(this);
+#endif
     QString errorstr;
-    if (!emuThread->bootROM(file, errorstr))
+    if (!bootROMWithSlot2(file, errorstr))
     {
-        QMessageBox::critical(this, "melonDS", errorstr);
+        if (!errorstr.isEmpty()) QMessageBox::critical(this, "melonDS", errorstr);
         return;
     }
 
@@ -1494,15 +1902,27 @@ void MainWindow::onClickRecentFile()
 
 void MainWindow::onBootFirmware()
 {
-    if (!verifySetup())
-        return;
+#ifdef _WIN32
+    if (WiiDS::BootPrivateRoomFirmware(this)) return;
+#endif
+    launchDSiTitle(0);
+}
 
+bool MainWindow::launchDSiTitle(u32 titleID)
+{
+    if (!verifySetup())
+        return false;
+
+#ifdef _WIN32
+    WiiDS::StopPrivateRoomFirmware(this);
+#endif
     QString errorstr;
-    if (!emuThread->bootFirmware(errorstr))
+    if (!emuThread->bootFirmware(errorstr, titleID))
     {
         QMessageBox::critical(this, "melonDS", errorstr);
-        return;
+        return false;
     }
+    return true;
 }
 
 void MainWindow::onInsertCart()
@@ -1512,18 +1932,25 @@ void MainWindow::onInsertCart()
         return;
 
     QString errorstr;
+    if (!prepareSlot2Startup(file, errorstr))
+    {
+        if (!errorstr.isEmpty()) QMessageBox::critical(this, "melonDS", errorstr);
+        return;
+    }
     if (!emuThread->insertCart(file, false, errorstr))
     {
         QMessageBox::critical(this, "melonDS", errorstr);
         return;
     }
 
+    emuInstance->doOnAllWindows([&file](MainWindow* win) { win->currentROM = file; });
     updateCartInserted(false);
 }
 
 void MainWindow::onEjectCart()
 {
     emuThread->ejectCart(false);
+    emuInstance->doOnAllWindows([](MainWindow* win) { win->currentROM.clear(); });
     updateCartInserted(false);
 }
 
@@ -1540,7 +1967,104 @@ void MainWindow::onInsertGBACart()
         return;
     }
 
+    emuInstance->slot2StartupManaged = false;
     updateCartInserted(true);
+}
+
+void MainWindow::onHotSwapGBACart()
+{
+    if (globalCfg.GetInt("Emu.ConsoleType") == 1)
+        return;
+    if (findChild<QDialog*>("GBASlotSwap", Qt::FindDirectChildrenOnly))
+        return;
+
+    emuThread->emuPause();
+    const auto resume = qScopeGuard([this] { emuThread->emuUnpause(); });
+    QDialog dialog(this);
+    dialog.setObjectName("GBASlotSwap");
+    dialog.setWindowTitle(tr("Hot swap GBA slot"));
+    auto* layout = new QVBoxLayout(&dialog);
+    layout->addWidget(new QLabel(tr("Current cartridge: %1").arg(emuInstance->gbaCartLabel()), &dialog));
+    auto* note = new QLabel(tr("Swap cartridges while the game is idle. Some games detect add-ons only at startup."), &dialog);
+    note->setWordWrap(true);
+    layout->addWidget(note);
+
+    auto* form = new QFormLayout;
+    auto* choice = new QComboBox(&dialog);
+    choice->setObjectName("slot2Cartridge");
+    choice->addItem(tr("Select a cartridge..."));
+    choice->addItem(tr("GBA ROM"), 0);
+    for (const int addon : {GBAAddon_RAMExpansion, GBAAddon_RumblePak,
+            GBAAddon_SolarSensorBoktai1, GBAAddon_SolarSensorBoktai2, GBAAddon_SolarSensorBoktai3,
+            GBAAddon_MotionPakHomebrew, GBAAddon_MotionPakRetail, GBAAddon_GuitarGrip, GBAAddon_EasyPiano})
+        choice->addItem(emuInstance->gbaAddonName(addon), addon);
+    choice->addItem(tr("Empty slot"), -1);
+    form->addRow(tr("Cartridge"), choice);
+
+    auto* fileRow = new QWidget(&dialog);
+    auto* fileLayout = new QHBoxLayout(fileRow);
+    fileLayout->setContentsMargins(0, 0, 0, 0);
+    auto* fileName = new QLineEdit(fileRow);
+    fileName->setReadOnly(true);
+    fileName->setFocusPolicy(Qt::NoFocus);
+    fileName->setObjectName("slot2RomPath");
+    auto* browse = new QPushButton(tr("Browse..."), fileRow);
+    fileLayout->addWidget(fileName, 1);
+    fileLayout->addWidget(browse);
+    fileRow->setEnabled(false);
+    form->addRow(tr("ROM file"), fileRow);
+    layout->addLayout(form);
+    auto* error = new QLabel(&dialog);
+    error->setObjectName("slot2Error");
+    error->setWordWrap(true);
+    layout->addWidget(error);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Apply | QDialogButtonBox::Cancel, &dialog);
+    auto* apply = buttons->button(QDialogButtonBox::Apply);
+    apply->setEnabled(false);
+    layout->addWidget(buttons);
+
+    QStringList rom;
+    connect(choice, qOverload<int>(&QComboBox::currentIndexChanged), &dialog, [&](int index) {
+        const bool isROM = choice->currentData().isValid() && choice->currentData().toInt() == 0;
+        fileRow->setEnabled(isROM);
+        apply->setEnabled(index > 0 && (!isROM || !rom.isEmpty()));
+        error->clear();
+    });
+    connect(browse, &QPushButton::clicked, &dialog, [&] {
+        const auto selected = pickROM(true, &dialog);
+        if (selected.isEmpty()) return;
+        rom = selected;
+        fileName->setText(rom.join(" | "));
+        apply->setEnabled(true);
+        apply->setFocus(Qt::OtherFocusReason);
+    });
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(apply, &QPushButton::clicked, &dialog, [&] {
+        const int type = choice->currentData().toInt();
+        QString failure;
+        if (type == 0)
+        {
+            if (!emuThread->insertCart(rom, true, failure)) { error->setText(failure); return; }
+        }
+        else if (type == -1)
+        {
+            if (!emuThread->ejectGBACart(failure)) { error->setText(failure); return; }
+        }
+        else if (!emuThread->insertGBAAddon(type, failure))
+        {
+            error->setText(failure);
+            return;
+        }
+        updateCartInserted(true);
+        emuInstance->slot2StartupManaged = false;
+        dialog.accept();
+    });
+    auto* hint = new QLabel(tr("D-pad: navigate   A: select   B: cancel   X: apply"), &dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    Slot2ControllerNavigation navigation(dialog, *emuInstance, *choice, *browse, *apply,
+        *buttons->button(QDialogButtonBox::Cancel));
+    dialog.exec();
 }
 
 void MainWindow::onInsertGBAAddon()
@@ -1549,18 +2073,86 @@ void MainWindow::onInsertGBAAddon()
     int type = act->data().toInt();
 
     QString errorstr;
-    if (!emuThread->insertGBAAddon(type, errorstr))
+    if (!(type == GBAAddon_EasyPiano && emuInstance->easyPianoInserted())
+        && !emuThread->insertGBAAddon(type, errorstr))
     {
         QMessageBox::critical(this, "melonDS", errorstr);
         return;
     }
 
+    emuInstance->slot2StartupManaged = false;
     updateCartInserted(true);
+}
+
+void MainWindow::onTogglePianoKeyboard()
+{
+    if (QApplication::activeModalWidget()) return;
+    if (globalCfg.GetInt("Emu.ConsoleType") == 1 || !emuInstance->easyPianoInserted())
+    {
+        emuInstance->osdAddMessage(0, "The virtual keyboard needs the Easy Piano cartridge in Slot-2.");
+        return;
+    }
+    auto* owner = emuInstance->getMainWindow();
+    if (!owner) return;
+    const bool visible = owner->pianoWindow && owner->pianoWindow->isVisible();
+    owner->setPianoWindowVisible(!visible);
+    if (visible)
+    {
+        owner->raise();
+        owner->activateWindow();
+        owner->setFocus(Qt::OtherFocusReason);
+    }
+}
+
+void MainWindow::updatePianoMenu()
+{
+    if (!actShowPiano)
+        return;
+
+    const bool inserted = globalCfg.GetInt("Emu.ConsoleType") == 0
+                       && emuInstance->easyPianoInserted();
+    if (!inserted && pianoWindow)
+        pianoWindow->hide();
+    const auto* owner = emuInstance->getMainWindow();
+    actShowPiano->setEnabled(inserted);
+    actShowPiano->setChecked(inserted && owner && owner->pianoWindow && owner->pianoWindow->isVisible());
+}
+
+void MainWindow::setPianoWindowVisible(bool visible)
+{
+    auto* owner = emuInstance->getMainWindow();
+    if (!visible)
+    {
+        if (owner->pianoWindow)
+            owner->pianoWindow->hide();
+        return;
+    }
+    if (!emuInstance->easyPianoInserted())
+        return;
+
+    if (!owner->pianoWindow)
+    {
+        owner->pianoWindow = new PianoKeyboard(*emuInstance, owner);
+        connect(owner->pianoWindow, &PianoKeyboard::visibilityChanged, owner, [owner]
+        {
+            owner->emuInstance->doOnAllWindows([](MainWindow* win) { win->updatePianoMenu(); });
+        });
+    }
+    owner->pianoWindow->showNormal();
+    owner->pianoWindow->raise();
+    owner->pianoWindow->activateWindow();
+    owner->pianoWindow->setFocus();
 }
 
 void MainWindow::onEjectGBACart()
 {
-    emuThread->ejectCart(true);
+    QString errorstr;
+    if (!emuThread->ejectGBACart(errorstr))
+    {
+        QMessageBox::critical(this, "melonDSX", errorstr);
+        return;
+    }
+    emuInstance->slot2StartupManaged = false;
     updateCartInserted(true);
 }
 
@@ -1718,6 +2310,9 @@ void MainWindow::onReset()
 
 void MainWindow::onStop()
 {
+#ifdef _WIN32
+    if (WiiDS::StopPrivateRoomFirmware(this)) return;
+#endif
     if (!emuThread->emuIsActive()) return;
 
     emuThread->emuStop(true);
@@ -1859,8 +2454,10 @@ void MainWindow::onOpenEmuSettings()
 
 void MainWindow::onEmuSettingsDialogFinished(int res)
 {
+    actSlot2StartupPreset->setEnabled(!currentROM.isEmpty() && globalCfg.GetInt("Emu.ConsoleType") == 0);
     if (globalCfg.GetInt("Emu.ConsoleType") == 1)
     {
+        actHotSwapGBACart->setEnabled(false);
         actInsertGBACart->setEnabled(false);
         for (auto act : actInsertGBAAddon)
             act->setEnabled(false);
@@ -1868,6 +2465,7 @@ void MainWindow::onEmuSettingsDialogFinished(int res)
     }
     else
     {
+        actHotSwapGBACart->setEnabled(true);
         actInsertGBACart->setEnabled(true);
         for (auto act : actInsertGBAAddon)
             act->setEnabled(true);
@@ -1876,6 +2474,8 @@ void MainWindow::onEmuSettingsDialogFinished(int res)
 
     if (EmuSettingsDialog::needsReset)
         onReset();
+
+    emuInstance->doOnAllWindows([](MainWindow* win) { win->updatePianoMenu(); });
 
     actCurrentGBACart->setText("GBA slot: " + emuInstance->gbaCartLabel());
 
@@ -2012,6 +2612,15 @@ void MainWindow::onMPSettingsFinished(int res)
 
 void MainWindow::onOpenWifiSettings()
 {
+    // The dialog owns one instance's pause and local Wii-link preferences.
+    // Reusing it from another window must not pause/connect that window too.
+    if (WifiSettingsDialog::currentDlg)
+    {
+        WifiSettingsDialog::currentDlg->raise();
+        WifiSettingsDialog::currentDlg->activateWindow();
+        return;
+    }
+
     emuThread->emuPause();
 
     WifiSettingsDialog* dlg = WifiSettingsDialog::openDlg(this);
@@ -2063,8 +2672,16 @@ void MainWindow::onChangeScreenSize()
 
 void MainWindow::onChangeScreenRotation(QAction* act)
 {
-    int rot = act->data().toInt();
-    windowCfg.SetInt("ScreenRotation", rot);
+    onRotateScreen(act->data().toInt());
+}
+
+void MainWindow::onRotateScreen(int rotation)
+{
+    if (rotation < 0 || rotation >= screenRot_MAX)
+        return;
+    windowCfg.SetInt("ScreenRotation", rotation);
+    if (hasMenu)
+        actScreenRotation[rotation]->setChecked(true);
 
     emit screenLayoutChange();
 }
@@ -2133,6 +2750,7 @@ void MainWindow::onChangeScreenAspect(QAction* act)
     }
 
     emit screenLayoutChange();
+    Config::Save();
 }
 
 void MainWindow::onChangeIntegerScaling(bool checked)
@@ -2205,21 +2823,56 @@ void MainWindow::onTitleUpdate(QString title)
 
 void MainWindow::toggleFullscreen()
 {
-    if (!isFullScreen())
+    const bool enabled = !isFullScreen();
+    emuInstance->doOnAllWindows([enabled](MainWindow* window) { window->setFullscreen(enabled); });
+}
+
+void MainWindow::setFullscreen(bool enabled)
+{
+    if (actFullscreen)
+        actFullscreen->setChecked(enabled);
+
+    if (fullscreenMenu)
+        fullscreenMenu->hide();
+    fullscreenMenuTimer.stop();
+
+    // Keep the original bar in the layout at zero height so its shortcuts still work.
+    if (hasMenu)
     {
-        showFullScreen();
-        if (hasMenu)
-            menuBar()->setFixedHeight(0); // Don't use hide() as menubar actions stop working
+        menuBar()->setMinimumHeight(0);
+        menuBar()->setMaximumHeight(enabled ? 0 : QWIDGETSIZE_MAX);
     }
-    else
+    setWindowState(enabled ? windowState() | Qt::WindowFullScreen
+                           : windowState() & ~Qt::WindowFullScreen);
+}
+
+void MainWindow::showFullscreenMenuAt(const QRect& topScreen, const QPoint& pointer)
+{
+    if (!hasMenu || !isFullScreen() || topScreen.isEmpty() ||
+        pointer.x() < topScreen.left() || pointer.x() > topScreen.right() ||
+        std::abs(pointer.y() - topScreen.top()) > 7)
+        return;
+
+    if (!fullscreenMenu)
     {
-        showNormal();
-        if (hasMenu)
-        {
-            int menuBarHeight = menuBar()->sizeHint().height();
-            menuBar()->setFixedHeight(menuBarHeight);
-        }
+        fullscreenMenu = new QMenuBar(this);
+        fullscreenMenu->setObjectName(QStringLiteral("FullscreenMenu"));
+        fullscreenMenu->setNativeMenuBar(false);
+        fullscreenMenu->setAutoFillBackground(true);
+        fullscreenMenu->setAttribute(Qt::WA_StyledBackground);
+        if (hasOGL)
+            fullscreenMenu->setAttribute(Qt::WA_NativeWindow);
+        for (auto* action : menuBar()->actions())
+            fullscreenMenu->addAction(action);
     }
+
+    const auto hint = fullscreenMenu->sizeHint();
+    const int barWidth = std::min(width(), std::max(hint.width(), topScreen.width()));
+    const int left = std::clamp(topScreen.left(), 0, width() - barWidth);
+    fullscreenMenu->setGeometry(left, topScreen.top(), barWidth, hint.height());
+    fullscreenMenu->show();
+    fullscreenMenu->raise();
+    fullscreenMenuTimer.start();
 }
 
 void MainWindow::onFullscreenToggled()
@@ -2245,7 +2898,11 @@ void MainWindow::onScreenEmphasisToggled()
 
 void MainWindow::onEmuStart()
 {
+    updatePianoMenu();
     if (!hasMenu) return;
+#ifdef _WIN32
+    WiiDS::StopPrivateRoomFirmware(this);
+#endif
 
     for (int i = 1; i < 9; i++)
     {
@@ -2281,7 +2938,11 @@ void MainWindow::onEmuStop()
 
     actPause->setEnabled(false);
     actReset->setEnabled(false);
+#ifdef _WIN32
+    actStop->setEnabled(hostedDownloadView != nullptr);
+#else
     actStop->setEnabled(false);
+#endif
     actFrameStep->setEnabled(false);
 
     actDateTime->setEnabled(true);

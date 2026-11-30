@@ -22,6 +22,7 @@
 #include <QDialog>
 #include <QPushButton>
 #include <initializer_list>
+#include <vector>
 
 #include "Config.h"
 #include "EmuInstance.h"
@@ -36,6 +37,8 @@ static constexpr std::initializer_list<int> hk_addons =
     HK_GuitarGripRed,
     HK_GuitarGripYellow,
     HK_GuitarGripBlue,
+    HK_GuitarGripStrumUp,
+    HK_GuitarGripStrumDown,
 };
 
 static constexpr std::initializer_list<const char*> hk_addons_labels =
@@ -46,6 +49,8 @@ static constexpr std::initializer_list<const char*> hk_addons_labels =
     "[Guitar Grip] Red",
     "[Guitar Grip] Yellow",
     "[Guitar Grip] Blue",
+    "[Guitar Grip] Strum up",
+    "[Guitar Grip] Strum down",
 };
 
 static_assert(hk_addons.size() == hk_addons_labels.size());
@@ -61,6 +66,11 @@ static constexpr std::initializer_list<int> hk_general =
     HK_SlowMoToggle,
     HK_FrameLimitToggle,
     HK_FullscreenToggle,
+    HK_RotateScreen0,
+    HK_RotateScreen90,
+    HK_RotateScreen180,
+    HK_RotateScreen270,
+    HK_HotSwapGBACart,
     HK_Lid,
     HK_Mic,
     HK_SwapScreens,
@@ -81,6 +91,11 @@ static constexpr std::initializer_list<const char*> hk_general_labels =
     "Toggle slow mo",
     "Toggle FPS limit",
     "Toggle fullscreen",
+    "Rotate screens to 0°",
+    "Rotate screens to 90°",
+    "Rotate screens to 180°",
+    "Rotate screens to 270°",
+    "Toggle Easy Piano keyboard",
     "Close/open lid",
     "Microphone",
     "Swap screens",
@@ -138,6 +153,7 @@ private:
         const std::initializer_list<const char*>& labels,
         int* keymap, int* joymap);
     void setupKeypadPage();
+    void refreshJoysticks();
 
     Ui::InputConfigDialog* ui;
 
@@ -147,6 +163,7 @@ private:
     int addonsKeyMap[hk_addons.size()], addonsJoyMap[hk_addons.size()];
     int hkGeneralKeyMap[hk_general.size()], hkGeneralJoyMap[hk_general.size()];
     int joystickID;
+    std::vector<SDL_JoystickID> joystickInstances;
 };
 
 

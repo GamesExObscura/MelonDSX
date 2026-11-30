@@ -44,7 +44,9 @@
 #include "Wifi.h"
 #include "Platform.h"
 #include "LocalMP.h"
+#include "WiiDSBridge.h"
 #include "Config.h"
+#include "DoubleShot.h"
 #include "RTC.h"
 #include "DSi.h"
 #include "DSi_I2C.h"
@@ -76,8 +78,12 @@ void EmuThread::attachWindow(MainWindow* window)
     connect(this, SIGNAL(windowEmuPause(bool)), window, SLOT(onEmuPause(bool)));
     connect(this, SIGNAL(windowEmuReset()), window, SLOT(onEmuReset()));
     connect(this, SIGNAL(autoScreenSizingChange(int)), window->panel, SLOT(onAutoScreenSizingChanged(int)));
-    connect(this, SIGNAL(windowFullscreenToggle()), window, SLOT(onFullscreenToggled()));
+    if (window->getWindowID() == 0)
+        connect(this, SIGNAL(windowFullscreenToggle()), window, SLOT(onFullscreenToggled()));
     connect(this, SIGNAL(screenEmphasisToggle()), window, SLOT(onScreenEmphasisToggled()));
+    connect(this, &EmuThread::screenRotationChange, window, &MainWindow::onRotateScreen);
+    if (window->getWindowID() == 0)
+        connect(this, &EmuThread::windowTogglePianoKeyboard, window, &MainWindow::onTogglePianoKeyboard);
 
     if (window->winHasMenu())
     {
@@ -94,8 +100,12 @@ void EmuThread::detachWindow(MainWindow* window)
     disconnect(this, SIGNAL(windowEmuPause(bool)), window, SLOT(onEmuPause(bool)));
     disconnect(this, SIGNAL(windowEmuReset()), window, SLOT(onEmuReset()));
     disconnect(this, SIGNAL(autoScreenSizingChange(int)), window->panel, SLOT(onAutoScreenSizingChanged(int)));
-    disconnect(this, SIGNAL(windowFullscreenToggle()), window, SLOT(onFullscreenToggled()));
+    if (window->getWindowID() == 0)
+        disconnect(this, SIGNAL(windowFullscreenToggle()), window, SLOT(onFullscreenToggled()));
     disconnect(this, SIGNAL(screenEmphasisToggle()), window, SLOT(onScreenEmphasisToggled()));
+    disconnect(this, &EmuThread::screenRotationChange, window, &MainWindow::onRotateScreen);
+    if (window->getWindowID() == 0)
+        disconnect(this, &EmuThread::windowTogglePianoKeyboard, window, &MainWindow::onTogglePianoKeyboard);
 
     if (window->winHasMenu())
     {
@@ -153,8 +163,13 @@ void EmuThread::run()
 
     while (emuStatus != emuStatus_Exit)
     {
-        if (emuInstance->instanceID == 0)
+        if (emuInstance->instanceID == 0
+#ifdef _WIN32
+            && !privateLANExternallyPumped
+#endif
+        )
             MPInterface::Get().Process();
+        WiiDSBridge::Process(emuInstance); // Discover Dolphin even without a ROM or while paused.
 
         emuInstance->inputProcess();
 
@@ -165,6 +180,10 @@ void EmuThread::run()
         if (emuInstance->hotkeyPressed(HK_FrameStep)) emuFrameStep();
 
         if (emuInstance->hotkeyPressed(HK_FullscreenToggle)) emit windowFullscreenToggle();
+        for (int rotation = 0; rotation < screenRot_MAX; rotation++)
+            if (emuInstance->hotkeyPressed(HK_RotateScreen0 + rotation))
+                emit screenRotationChange(rotation);
+        if (emuInstance->hotkeyPressed(HK_HotSwapGBACart)) emit windowTogglePianoKeyboard();
 
         if (emuInstance->hotkeyPressed(HK_SwapScreens)) emit swapScreensToggle();
         if (emuInstance->hotkeyPressed(HK_SwapScreenEmphasis)) emit screenEmphasisToggle();
@@ -255,10 +274,7 @@ void EmuThread::run()
             // process input and hotkeys
             emuInstance->nds->SetKeyMask(emuInstance->inputMask);
 
-            if (emuInstance->isTouching)
-                emuInstance->nds->TouchScreen(emuInstance->touchX, emuInstance->touchY);
-            else
-                emuInstance->nds->ReleaseScreen();
+            emuInstance->applyTouchInput();
 
             if (emuInstance->hotkeyPressed(HK_Lid))
             {
@@ -322,6 +338,8 @@ void EmuThread::run()
             {
                 frontBufferLock.lock();
                 frontBuffer = emuInstance->nds->GPU.FrontBuffer;
+                if (emuInstance->getInstanceID() == 0 && emuInstance->nds->GPU.Framebuffer[frontBuffer][1])
+                    DoubleShot::Video(emuInstance->nds->GPU.Framebuffer[frontBuffer][1].get(), 256, 192, 256);
                 frontBufferLock.unlock();
             }
             else
@@ -426,7 +444,7 @@ void EmuThread::run()
                     winUpdateFreq = 1;
                     
                 double actualfps = (59.8261 * 263.0) / nlines;
-                snprintf(melontitle, sizeof(melontitle), "[%d/%.0f] melonDS " MELONDS_VERSION, fps, actualfps);
+                snprintf(melontitle, sizeof(melontitle), "[%d/%.0f] " MELONDS_DISPLAY_NAME " " MELONDS_VERSION, fps, actualfps);
                 changeWindowTitle(melontitle);
             }
         }
@@ -439,7 +457,7 @@ void EmuThread::run()
 
             emit windowUpdate();
 
-            snprintf(melontitle, sizeof(melontitle), "melonDS " MELONDS_VERSION);
+            snprintf(melontitle, sizeof(melontitle), MELONDS_DISPLAY_NAME " " MELONDS_VERSION);
             changeWindowTitle(melontitle);
 
             SDL_Delay(75);
@@ -453,6 +471,22 @@ void EmuThread::run()
         handleMessages();
     }
 }
+
+#ifdef _WIN32
+struct PrivateLANReplacement
+{
+    std::unique_ptr<MPInterface> room;
+    bool externallyPumped;
+    QSemaphore finished;
+};
+
+void EmuThread::replacePrivateLAN(std::unique_ptr<MPInterface> room, bool externallyPumped)
+{
+    PrivateLANReplacement replacement{std::move(room), externallyPumped, QSemaphore{}};
+    sendMessage({.type = msg_ReplacePrivateLAN, .param = QVariant::fromValue(static_cast<void*>(&replacement))});
+    replacement.finished.acquire();
+}
+#endif
 
 void EmuThread::sendMessage(Message msg)
 {
@@ -489,7 +523,12 @@ void EmuThread::handleMessages()
             emuPauseStack = emuPauseStackRunning;
 
             emuInstance->audioDisable();
+            WiiDSBridge::ResetRadio(emuInstance);
+#ifdef _WIN32
+            MPInterface::GetRadio().End(emuInstance->instanceID);
+#else
             MPInterface::Get().End(emuInstance->instanceID);
+#endif
             break;
 
         case msg_EmuRun:
@@ -535,6 +574,7 @@ void EmuThread::handleMessages()
         case msg_EmuStop:
             if (msg.param.value<bool>())
                 emuInstance->nds->Stop();
+            WiiDSBridge::ResetRadio(emuInstance);
             emuStatus = emuStatus_Paused;
             emuActive = false;
 
@@ -586,7 +626,7 @@ void EmuThread::handleMessages()
 
         case msg_BootFirmware:
             msgResult = 0;
-            if (!emuInstance->bootToMenu(msgError))
+            if (!emuInstance->bootToMenu(msgError, msg.param.toUInt()))
                 break;
 
             assert(emuInstance->nds != nullptr);
@@ -616,12 +656,17 @@ void EmuThread::handleMessages()
 
         case msg_InsertGBAAddon:
             msgResult = 0;
-            emuInstance->loadGBAAddon(msg.param.value<int>(), msgError);
+            if (!emuInstance->loadGBAAddon(msg.param.value<int>(), msgError))
+                break;
             msgResult = 1;
             break;
 
         case msg_EjectGBACart:
+            msgResult = 0;
+            if (!emuInstance->flushGBASave(msgError))
+                break;
             emuInstance->ejectGBACart();
+            msgResult = 1;
             break;
 
         case msg_SaveState:
@@ -660,6 +705,24 @@ void EmuThread::handleMessages()
         case msg_EnableCheats:
             emuInstance->enableCheats(msg.param.value<bool>());
             break;
+#ifdef _WIN32
+        case msg_ReplacePrivateLAN:
+            {
+                auto& replacement = *static_cast<PrivateLANReplacement*>(msg.param.value<void*>());
+                privateLANExternallyPumped = replacement.externallyPumped;
+                if (replacement.room)
+                    MPInterface::AdoptPrivateLAN(std::move(replacement.room));
+                else
+                {
+                    MPInterface::Set(MPInterface_Local);
+                    MPInterface::Get().SetRecvTimeout(Config::GetGlobalTable().GetInt("MP.RecvTimeout"));
+                }
+                if (emuActive && emuInstance->nds && emuInstance->nds->Wifi.IsPoweredOn())
+                    Platform::MP_Begin(emuInstance);
+                replacement.finished.release();
+            }
+            continue;
+#endif
         }
 
         msgSemaphore.release();
@@ -788,9 +851,9 @@ int EmuThread::bootROM(const QStringList& filename, QString& errorstr)
     return msgResult;
 }
 
-int EmuThread::bootFirmware(QString& errorstr)
+int EmuThread::bootFirmware(QString& errorstr, u32 titleID)
 {
-    sendMessage(msg_BootFirmware);
+    sendMessage({.type = msg_BootFirmware, .param = titleID});
     waitMessage();
     if (!msgResult)
     {
@@ -818,6 +881,14 @@ void EmuThread::ejectCart(bool gba)
 {
     sendMessage(gba ? msg_EjectGBACart : msg_EjectCart);
     waitMessage();
+}
+
+int EmuThread::ejectGBACart(QString& errorstr)
+{
+    sendMessage(msg_EjectGBACart);
+    waitMessage();
+    errorstr = msgResult ? "" : msgError;
+    return msgResult;
 }
 
 int EmuThread::insertGBAAddon(int type, QString& errorstr)

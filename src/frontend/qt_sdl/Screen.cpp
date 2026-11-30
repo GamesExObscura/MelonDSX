@@ -38,6 +38,7 @@
 #include "GPU3D_OpenGL.h"
 #include "Platform.h"
 #include "Config.h"
+#include "DoubleShot.h"
 
 #include "main_shaders.h"
 #include "OSD_shaders.h"
@@ -122,6 +123,8 @@ void ScreenPanel::loadConfig()
     auto& cfg = mainWindow->getWindowConfig();
     
     screenRotation = cfg.GetInt("ScreenRotation");
+    if (emuInstance->getInstanceID() == 0 && mainWindow->getWindowID() == 0)
+        DoubleShot::SetScreenRotation(screenRotation);
     screenGap = cfg.GetInt("ScreenGap");
     screenLayout = cfg.GetInt("ScreenLayout");
     screenSwap = cfg.GetBool("ScreenSwap");
@@ -151,6 +154,7 @@ void ScreenPanel::setupScreenLayout()
 
     int sizing = screenSizing;
     if (sizing == screenSizing_Auto) sizing = autoScreenSizing;
+    if (emuInstance->getInstanceID() == 0 && DoubleShot::Connected()) sizing = screenSizing_TopOnly;
 
     float aspectTop, aspectBot;
 
@@ -279,11 +283,33 @@ void ScreenPanel::mouseReleaseEvent(QMouseEvent* event)
     }
 }
 
+QRect ScreenPanel::topScreenBounds() const
+{
+    QRect bounds;
+    for (int i = 0; i < numScreens; ++i)
+    {
+        if (screenKind[i] != 0)
+            continue;
+        const auto* m = screenMatrix[i];
+        const auto rect = QTransform(m[0], m[1], m[2], m[3], m[4], m[5]).mapRect(QRect(0, 0, 256, 192));
+        if (rect.width() * rect.height() > bounds.width() * bounds.height())
+            bounds = rect;
+    }
+    return bounds;
+}
+
 void ScreenPanel::mouseMoveEvent(QMouseEvent* event)
 {
     event->accept();
 
     showCursor();
+    if (mainWindow->isFullScreen() && event->buttons() == Qt::NoButton)
+    {
+        const auto bounds = topScreenBounds();
+        if (!bounds.isEmpty())
+            mainWindow->showFullscreenMenuAt(bounds.translated(pos()),
+                                              mapTo(mainWindow, event->position().toPoint()));
+    }
 
     if (!emuInstance->emuIsActive()) return;
     //if (!(event->buttons() & Qt::LeftButton)) return;
@@ -1149,6 +1175,44 @@ void ScreenPanelGL::drawScreenGL()
         }
 
         screenSettingsLock.lock();
+
+        if (emuInstance->getInstanceID() == 0 && DoubleShot::VideoDue())
+        {
+            GLint tw = 0, th = 0, pack = 0;
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &tw);
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &th);
+            if (tw > 0 && tw <= 4096 && th >= 386 && th <= 8192)
+            {
+                std::array<melonDS::u32,320*240> capture{};
+                GLint read = 0, draw = 0, texture = 0, pbo = 0;
+                glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+                glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+                glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+                glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pbo);
+                GLuint fb[2]{}, target = 0;
+                glGenFramebuffers(2, fb); glGenTextures(1, &target);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[0]);
+                glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+                glBindTexture(GL_TEXTURE_2D, target);
+                glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 320, 240, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb[1]);
+                glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+                const int scale = th / 386;
+                glBlitFramebuffer(0, 194*scale, tw, 386*scale, 0, 0, 320, 240, GL_COLOR_BUFFER_BIT, GL_LINEAR);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, fb[1]);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, 0);
+                glGetIntegerv(GL_PACK_ALIGNMENT, &pack);
+                glPixelStorei(GL_PACK_ALIGNMENT, 4);
+                glReadPixels(0, 0, 320, 240, GL_BGRA, GL_UNSIGNED_BYTE, capture.data());
+                glPixelStorei(GL_PACK_ALIGNMENT, pack);
+                glBindBuffer(GL_PIXEL_PACK_BUFFER, pbo);
+                glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, draw);
+                glBindTexture(GL_TEXTURE_2D, texture);
+                glDeleteFramebuffers(2, fb); glDeleteTextures(1, &target);
+                DoubleShot::Video(capture.data(), 320, 240, 320);
+            }
+        }
 
         GLint filter = this->filter ? GL_LINEAR : GL_NEAREST;
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);

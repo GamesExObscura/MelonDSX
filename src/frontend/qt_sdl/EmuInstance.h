@@ -20,6 +20,8 @@
 #define EMUINSTANCE_H
 
 #include <SDL2/SDL.h>
+#include <atomic>
+#include <optional>
 
 #include "Platform.h"
 #include "main.h"
@@ -55,8 +57,16 @@ enum
     HK_GuitarGripRed,
     HK_GuitarGripYellow,
     HK_GuitarGripBlue,
+    HK_GuitarGripStrumUp,
+    HK_GuitarGripStrumDown,
+    HK_RotateScreen0,
+    HK_RotateScreen90,
+    HK_RotateScreen180,
+    HK_RotateScreen270,
+    HK_HotSwapGBACart, // Legacy binding key; now toggles the Easy Piano keyboard window.
     HK_MAX
 };
+static_assert(HK_MAX <= 32, "Hotkeys must fit in the input masks.");
 
 enum
 {
@@ -100,6 +110,9 @@ public:
 
     Config::Table& getGlobalConfig() { return globalCfg; }
     Config::Table& getLocalConfig() { return localCfg; }
+    void applyWiiDSSettings();
+    void setWiiDSLaunchOverride(std::optional<bool> enabled);
+    std::optional<bool> getWiiDSLaunchOverride() const { return wiiDSLaunchOverride; }
 
     void broadcastCommand(int cmd, QVariant param = QVariant());
     void handleCommand(int cmd, QVariant& param);
@@ -154,11 +167,20 @@ public:
 
     void setJoystick(int id);
     int getJoystickID() { return joystickID; }
+#ifdef _WIN32
+    void hostedDownloadKey(QKeyEvent* event, bool pressed);
+    void hostedDownloadReleaseKeys() { hostedKeys = 0xFFF; }
+    melonDS::u16 hostedDownloadKeys();
+    void borrowAudioForHostedDownload(bool borrow);
+#endif
     SDL_Joystick* getJoystick() { return joystick; }
     std::shared_ptr<SDL_mutex> getJoyMutex() { return joyMutex; }
+    std::pair<melonDS::u32, SDL_JoystickID> controllerNavigationInput();
 
     void touchScreen(int x, int y);
     void releaseScreen();
+    void setPianoKeys(melonDS::u16 keys) { pianoKeys.store(keys, std::memory_order_relaxed); }
+    melonDS::u16 getPianoKeys() const { return pianoKeys.load(std::memory_order_relaxed); }
 
     // mic start/stop control from core
     void micStart();
@@ -197,7 +219,7 @@ private:
     std::optional<melonDS::FATStorage> loadSDCard(const std::string& key) noexcept;
     void setBatteryLevels();
     void reset();
-    bool bootToMenu(QString& errorstr);
+    bool bootToMenu(QString& errorstr, melonDS::u32 titleID);
     melonDS::u32 decompressROM(const melonDS::u8* inContent, const melonDS::u32 inSize, std::unique_ptr<melonDS::u8[]>& outContent);
     void clearBackupState();
     std::pair<std::unique_ptr<melonDS::Firmware>, std::string> generateDefaultFirmware();
@@ -212,13 +234,16 @@ private:
     QString cartLabel();
 
     bool loadGBAROM(QStringList filepath, QString& errorstr);
-    void loadGBAAddon(int type, QString& errorstr);
+    bool loadGBAAddon(int type, QString& errorstr);
+    bool flushGBASave(QString& errorstr);
     void ejectGBACart();
     bool gbaCartInserted();
+    bool easyPianoInserted() const { return gbaCartType == melonDS::GBAAddon_EasyPiano && consoleType == 0; }
     QString gbaAddonName(int addon);
     QString gbaCartLabel();
 
     void audioInit();
+    void audioOpenOutput();
     void audioDeInit();
     void audioEnable();
     void audioDisable();
@@ -244,9 +269,11 @@ private:
 
     void openJoystick();
     void closeJoystick();
+    std::unique_ptr<SaveManager> createSaveManager(const std::string& path);
     bool joystickButtonDown(int val);
 
     void inputProcess();
+    void applyTouchInput();
 
     bool hotkeyDown(int id)     { return hotkeyMask    & (1<<id); }
     bool hotkeyPressed(int id)  { return hotkeyPress   & (1<<id); }
@@ -268,6 +295,7 @@ private:
 
     Config::Table globalCfg;
     Config::Table localCfg;
+    std::optional<bool> wiiDSLaunchOverride;
 
     int consoleType;
     melonDS::NDS* nds;
@@ -280,10 +308,13 @@ private:
     std::unique_ptr<melonDS::NDSCart::CartCommon> nextCart;
 
     int gbaCartType;
+    bool slot2StartupManaged = false;
+    melonDS::u32 dsiWareBootTitle = 0;
     std::string baseGBAROMDir;
     std::string baseGBAROMName;
     std::string baseGBAAssetName;
     bool changeGBACart;
+    std::atomic<melonDS::u16> pianoKeys{0};
     std::unique_ptr<melonDS::GBACart::CartCommon> nextGBACart;
 
     // HACK
@@ -348,6 +379,7 @@ private:
 
     int keyMapping[12];
     int joyMapping[12];
+    bool useStandardGamepad = false;
     int hkKeyMapping[HK_MAX];
     int hkJoyMapping[HK_MAX];
 
@@ -368,12 +400,19 @@ private:
     melonDS::u32 hotkeyPress, hotkeyRelease;
 
     melonDS::u32 inputMask;
+#ifdef _WIN32
+    melonDS::u16 hostedKeys = 0xFFF;
+#endif
 
     bool isTouching;
     melonDS::u16 touchX, touchY;
+    int guitarStrumStep = 0;
+    int guitarStrumDirection = 0;
+    int pendingGuitarStrum = 0;
 
     friend class EmuThread;
     friend class MainWindow;
+    friend class PianoKeyboard;
 };
 
 #endif //EMUINSTANCE_H

@@ -25,6 +25,8 @@
 #include <QPushButton>
 #include <QInputDialog>
 #include <QMessageBox>
+#include <QTimerEvent>
+#include <QDialogButtonBox>
 
 #include "LANDialog.h"
 #include "Config.h"
@@ -313,7 +315,7 @@ LANDialog::LANDialog(QWidget* parent) : QDialog(parent), ui(new Ui::LANDialog)
 
 LANDialog::~LANDialog()
 {
-    killTimer(timerID);
+    if (timerID) killTimer(timerID);
 
     delete ui;
 }
@@ -331,26 +333,23 @@ void LANDialog::done(int r)
         return;
     }
 
-    bool showwarning = true;
-    if (lan().GetNumPlayers() < 2)
-        showwarning = false;
-
-    if (showwarning)
+    if (lan().GetPlayerList().size() >= 2)
     {
-        if (QMessageBox::warning(this, "melonDS", "Really leave this LAN game?",
+        if (QMessageBox::warning(this, windowTitle(), tr("Really leave this LAN game?"),
                                  QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::No)
             return;
     }
 
+    killTimer(timerID);
+    timerID = 0;
     lan().EndSession();
     setMPInterface(MPInterface_Local);
-
     QDialog::done(r);
 }
 
 void LANDialog::timerEvent(QTimerEvent *event)
 {
-    doUpdatePlayerList();
+    if (event->timerId() == timerID) doUpdatePlayerList();
 }
 
 void LANDialog::doUpdatePlayerList()

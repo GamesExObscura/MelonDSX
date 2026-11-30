@@ -400,6 +400,8 @@ enum KeyType
 // Check if a given key is being pressed.
 // @param type The type of the key to check.
 bool Addon_KeyDown(KeyType type, void* userdata);
+// Bits 0 through 12 correspond to piano notes in chromatic order.
+u16 Addon_PianoKeys(void* userdata);
 
 // Called by the DS Rumble Pak emulation to start the necessary
 // rumble effects on the connected game controller, if available.

@@ -51,6 +51,11 @@ public:
     static MPInterface& Get() { return *Current; }
     static MPInterfaceType GetType() { return CurrentType; }
     static void Set(MPInterfaceType type);
+#ifdef _WIN32
+    static void AdoptPrivateLAN(std::unique_ptr<MPInterface> room);
+    static bool IsPrivateLAN();
+    static MPInterface& GetRadio();
+#endif
 
     [[nodiscard]] int GetRecvTimeout() const noexcept { return RecvTimeout; }
     void SetRecvTimeout(int timeout) noexcept { RecvTimeout = timeout; }

@@ -30,7 +30,7 @@ AboutDialog::AboutDialog(QWidget *parent) :
 {
     ui->setupUi(this);
 
-    ui->lblVersionInfo->setText("Version " MELONDS_VERSION);
+    ui->lblVersionInfo->setText("Version " MELONDS_VERSION "\nBased on melonDS " MELONDS_UPSTREAM_VERSION);
 #ifdef MELONDS_EMBED_BUILD_INFO
     ui->lblBuildInfo->setText(
         "Branch: " MELONDS_GIT_BRANCH "\n"
@@ -55,5 +55,5 @@ void AboutDialog::openWebsite()
 
 void AboutDialog::openGitHub()
 {
-    QDesktopServices::openUrl(QUrl("https://github.com/melonDS-emu/melonDS"));;
+    QDesktopServices::openUrl(QUrl("https://github.com/GamesExObscura/MelondsX"));
 }

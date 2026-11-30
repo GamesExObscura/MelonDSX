@@ -18,6 +18,7 @@
 
 #ifndef WIFI_H
 #define WIFI_H
+#include "WiiDSNativeMPRound.h"
 
 #include "Savestate.h"
 
@@ -172,6 +173,7 @@ public:
 
     const u8* GetMAC() const;
     const u8* GetBSSID() const;
+    bool IsPoweredOn() const { return PowerOn; }
 
 private:
     melonDS::NDS& NDS;
@@ -248,6 +250,9 @@ private:
     bool IsMPClient;
     u64 NextSync;           // for clients: timestamp for next sync point
     u64 RXTimestamp;
+    WiiDSNativeMPRound WiiDSRound;
+    u64 WiiDSGeneration = 0;
+    bool WiiDSMPStarted = false;
 
     class WifiAP* WifiAP;
 

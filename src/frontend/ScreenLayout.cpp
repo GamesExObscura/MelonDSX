@@ -129,10 +129,12 @@ void ScreenLayout::Setup(int screenWidth, int screenHeight,
     bool swapScreens,
     float topAspect, float botAspect)
 {
-    HybEnable = screenLayout == 3;
+    HybEnable = screenLayout == screenLayout_Hybrid &&
+                sizing != screenSizing_TopOnly && sizing != screenSizing_BotOnly;
+    if (screenLayout == screenLayout_Hybrid)
+        screenLayout = screenLayout_Natural;
     if (HybEnable)
     {
-        screenLayout = screenLayout_Natural;
         sizing = screenSizing_Even;
         HybScreen = swapScreens ? 1 : 0;
         swapScreens = false;

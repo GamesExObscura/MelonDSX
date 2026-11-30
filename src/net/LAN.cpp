@@ -44,6 +44,9 @@
 
 #include "LAN.h"
 
+#ifdef _WIN32
+#include "LANPrivateLink.h"
+#endif
 
 namespace melonDS
 {
@@ -60,7 +63,26 @@ enum
 {
     Chan_Cmd = 0,           // channel 0 -- control commands
     Chan_MP,                // channel 1 -- MP data exchange
+    Chan_Hosted,            // private Download Play media and controls
 };
+
+#ifdef _WIN32
+static bool IsRadioBeacon(u32 type, const u8* packet, u32 length)
+{
+    // The 802.11 frame starts after the 12-byte melonDS TX header.
+    return type == 0 && length >= 14 && (packet[12] & 0xFC) == 0x80;
+}
+
+static bool IsRadioHandshake(u32 type, const u8* packet, u32 length)
+{
+    if (type != 0 || length < 12 + 24)
+        return false;
+
+    // Probe, authentication, association and reassociation management frames.
+    const auto subtype = packet[12] & 0xFC;
+    return subtype <= 0x50 ? (subtype & 0x0F) == 0 : subtype == 0xB0;
+}
+#endif
 
 enum
 {
@@ -223,14 +245,25 @@ void LAN::EndDiscovery()
 
 bool LAN::StartHost(const char* playername, int numplayers)
 {
-    if (!Inited) return false;
-    if (numplayers > 16) return false;
+    return StartHostOn(playername, numplayers, nullptr, kLANPort);
+}
 
-    ENetAddress addr;
+bool LAN::StartHostOn(const char* playername, int numplayers, const char* address, u16 port)
+{
+    if (!Inited || Host || numplayers < 2 || numplayers > 16) return false;
+
+    ENetAddress addr{};
     addr.host = ENET_HOST_ANY;
-    addr.port = kLANPort;
+    addr.port = port;
+    if (address && enet_address_set_host_ip(&addr, address) != 0)
+        return false;
 
-    Host = enet_host_create(&addr, 16, 2, 0, 0);
+    const size_t channels =
+#ifdef _WIN32
+        IsHostedDownloadPlay() ? 3 :
+#endif
+        2;
+    Host = enet_host_create(&addr, 16, channels, 0, 0);
     if (!Host)
     {
         return false;
@@ -257,24 +290,40 @@ bool LAN::StartHost(const char* playername, int numplayers)
     Active = true;
     IsHost = true;
 
+#ifdef _WIN32
+    if (Private)
+        return true;
+#endif
     StartDiscovery();
     return true;
 }
 
 bool LAN::StartClient(const char* playername, const char* host)
 {
-    if (!Inited) return false;
+    return StartClientOn(playername, host, kLANPort);
+}
 
-    Host = enet_host_create(nullptr, 16, 2, 0, 0);
+bool LAN::StartClientOn(const char* playername, const char* host, u16 port)
+{
+    if (!Inited || Host) return false;
+
+    ENetAddress addr{};
+    if (enet_address_set_host(&addr, host) != 0)
+        return false;
+    addr.port = port;
+
+    const size_t channels =
+#ifdef _WIN32
+        IsHostedDownloadPlay() ? 3 :
+#endif
+        2;
+    Host = enet_host_create(nullptr, 16, channels, 0, 0);
     if (!Host)
     {
         return false;
     }
 
-    ENetAddress addr;
-    enet_address_set_host(&addr, host);
-    addr.port = kLANPort;
-    ENetPeer* peer = enet_host_connect(Host, &addr, 2, 0);
+    ENetPeer* peer = enet_host_connect(Host, &addr, channels, 0);
     if (!peer)
     {
         enet_host_destroy(Host);
@@ -306,20 +355,37 @@ bool LAN::StartClient(const char* playername, const char* host)
         {
             if (conn == 0 && event.type == ENET_EVENT_TYPE_CONNECT)
             {
+#ifdef _WIN32
+                if (Private && !Private->Attach(peer, false))
+                    break;
+#endif
                 conn = 1;
             }
-            else if (conn == 1 && event.type == ENET_EVENT_TYPE_RECEIVE)
+            else if (event.type == ENET_EVENT_TYPE_RECEIVE)
             {
+#ifdef _WIN32
+                if (Private && Private->Receive(event, false) != PrivateLink::Payload)
+                    continue;
+#endif
+                const std::unique_ptr<ENetPacket, decltype(&enet_packet_destroy)> packet(event.packet,
+                                                                                       enet_packet_destroy);
+                if (conn != 1 || event.channelID != Chan_Cmd || packet->dataLength != 11)
+                    continue;
                 u8* data = event.packet->data;
-                if (event.channelID != Chan_Cmd) continue;
                 if (data[0] != Cmd_ClientInit) continue;
-                if (event.packet->dataLength != 11) continue;
 
                 u32 magic = data[1] | (data[2] << 8) | (data[3] << 16) | (data[4] << 24);
                 u32 version = data[5] | (data[6] << 8) | (data[7] << 16) | (data[8] << 24);
                 if (magic != kLANMagic) continue;
-                if (version != kProtocolVersion) continue;
-                if (data[10] > 16) continue;
+                if (version != kProtocolVersion
+#ifdef _WIN32
+                    + (IsHostedDownloadPlay() ? 2 : 0)
+#endif
+                ) continue;
+                if (data[9] == 0 || data[10] < 2 || data[10] > 16 || data[9] >= data[10]) continue;
+#ifdef _WIN32
+            if (Private && (data[9] != 1 || data[10] != 2)) continue;
+#endif
 
                 MaxPlayers = data[10];
 
@@ -337,7 +403,8 @@ bool LAN::StartClient(const char* playername, const char* host)
                 cmd[8] = (u8)(kProtocolVersion >> 24);
                 memcpy(&cmd[9], &MyPlayer, sizeof(Player));
                 ENetPacket* pkt = enet_packet_create(cmd, 9+sizeof(Player), ENET_PACKET_FLAG_RELIABLE);
-                enet_peer_send(event.peer, Chan_Cmd, pkt);
+                SendTo(event.peer, Chan_Cmd, pkt);
+                enet_host_flush(Host);
 
                 conn = 2;
                 break;
@@ -378,6 +445,16 @@ void LAN::EndSession()
 
     Active = false;
 
+#ifdef _WIN32
+    if (Private)
+    {
+        Private->LogRadio(IsHost, "close");
+        HostedDatagrams.clear();
+        if (Private->Peer)
+            enet_peer_disconnect_now(Private->Peer, 0);
+    }
+#endif
+
     while (!RXQueue.empty())
     {
         ENetPacket* packet = RXQueue.front();
@@ -395,9 +472,119 @@ void LAN::EndSession()
         RemotePeers[i] = nullptr;
     }
 
-    enet_host_destroy(Host);
+    if (Host) enet_host_destroy(Host);
     Host = nullptr;
     IsHost = false;
+#ifdef _WIN32
+    Private.reset();
+#endif
+    ConnectedBitmask = 0;
+    LastHostID = -1;
+    LastHostPeer = nullptr;
+    NumPlayers = 0;
+    MaxPlayers = 0;
+    memset(Players, 0, sizeof(Players));
+}
+
+#ifdef _WIN32
+bool LAN::StartPrivateHost(const char* player, const char* address, u16 port, std::string passphrase,
+                           bool hostedDownloadPlay)
+{
+    if (Host || port < 1024 || passphrase.size() < 12 || passphrase.size() > 256)
+        return false;
+    try
+    {
+        Private = std::make_unique<PrivateLink>(passphrase, hostedDownloadPlay);
+        if (StartHostOn(player, 2, address, port))
+        {
+            Private->LogRadio(true, "open");
+            return true;
+        }
+    }
+    catch (const std::exception& error)
+    {
+        Platform::Log(Platform::LogLevel::Error, "DS Private Room: %s\n", error.what());
+    }
+    if (Host)
+    {
+        enet_host_destroy(Host);
+        Host = nullptr;
+    }
+    Private.reset();
+    return false;
+}
+
+bool LAN::StartPrivateClient(const char* player, const char* host, u16 port, std::string passphrase,
+                             bool hostedDownloadPlay)
+{
+    if (Host || port < 1024 || passphrase.size() < 12 || passphrase.size() > 256)
+        return false;
+    try
+    {
+        Private = std::make_unique<PrivateLink>(passphrase, hostedDownloadPlay);
+        if (StartClientOn(player, host, port))
+        {
+            Private->LogRadio(false, "open");
+            return true;
+        }
+    }
+    catch (const std::exception& error)
+    {
+        Platform::Log(Platform::LogLevel::Error, "DS Private Room: %s\n", error.what());
+    }
+    if (Host)
+    {
+        enet_host_destroy(Host);
+        Host = nullptr;
+    }
+    Private.reset();
+    return false;
+}
+
+bool LAN::IsHostedDownloadPlay() const { return Private && Private->Hosted; }
+MPInterface& LAN::HostedRadio() { return *Private->Radio; }
+u64 LAN::HostedPeerGeneration() const { return HasHostedPeer() ? Private->Generation : 0; }
+
+bool LAN::HasHostedPeer() const
+{
+    return IsHostedDownloadPlay() && Private->IsReady() && (IsHost ? Players[1].Status == Player_Client
+                                                                  : Players[0].Status == Player_Host);
+}
+
+void LAN::SendHostedDatagram(const u8* data, size_t size)
+{
+    // Keep datagrams below the path MTU, including the authenticated envelope.
+    if (!HasHostedPeer() || size == 0 || size > 1050) return;
+    SendTo(nullptr, Chan_Hosted, enet_packet_create(data, size, ENET_PACKET_FLAG_UNSEQUENCED));
+}
+
+void LAN::FlushHostedDatagrams()
+{
+    if (IsHostedDownloadPlay() && Host) enet_host_flush(Host);
+}
+
+std::vector<std::vector<u8>> LAN::TakeHostedDatagrams()
+{
+    std::vector<std::vector<u8>> received;
+    received.swap(HostedDatagrams);
+    return received;
+}
+#endif
+
+void LAN::SendTo(ENetPeer* peer, u8 channel, ENetPacket* packet)
+{
+    if (!packet) return;
+#ifdef _WIN32
+    if (Private)
+    {
+        Private->Send(peer, channel, packet);
+        return;
+    }
+#endif
+    if (!peer)
+        enet_host_broadcast(Host, channel, packet);
+    else if (enet_peer_send(peer, channel, packet) < 0)
+        enet_packet_destroy(packet);
 }
 
 
@@ -501,11 +688,53 @@ void LAN::HostUpdatePlayerList()
     cmd[1] = (u8)NumPlayers;
     memcpy(&cmd[2], Players, sizeof(Players));
     ENetPacket* pkt = enet_packet_create(cmd, 2+sizeof(Players), ENET_PACKET_FLAG_RELIABLE);
-    enet_host_broadcast(Host, Chan_Cmd, pkt);
+    SendTo(nullptr, Chan_Cmd, pkt);
 }
 
 void LAN::ClientUpdatePlayerList()
 {
+}
+
+void LAN::AdmitHostPeer(ENetPeer* peer)
+{
+    if (NumPlayers >= MaxPlayers || NumPlayers >= 16
+#ifdef _WIN32
+        || (IsHostedDownloadPlay() && peer->channelCount != 3)
+#endif
+    )
+    {
+        enet_peer_disconnect(peer, 0);
+        return;
+    }
+
+    int id = 0;
+    while (id < NumPlayers && Players[id].Status != Player_None)
+        ++id;
+
+    const u32 version = kProtocolVersion
+#ifdef _WIN32
+        + (IsHostedDownloadPlay() ? 2 : 0)
+#endif
+        ;
+    const u8 cmd[] = {
+        Cmd_ClientInit,
+        static_cast<u8>(kLANMagic), static_cast<u8>(kLANMagic >> 8),
+        static_cast<u8>(kLANMagic >> 16), static_cast<u8>(kLANMagic >> 24),
+        static_cast<u8>(version), static_cast<u8>(version >> 8),
+        static_cast<u8>(version >> 16), static_cast<u8>(version >> 24),
+        static_cast<u8>(id), static_cast<u8>(MaxPlayers),
+    };
+    SendTo(peer, Chan_Cmd, enet_packet_create(cmd, sizeof(cmd), ENET_PACKET_FLAG_RELIABLE));
+
+    Platform::Mutex_Lock(PlayersMutex);
+    Players[id].ID = id;
+    Players[id].Status = Player_Connecting;
+    Players[id].Address = peer->address.host;
+    peer->data = &Players[id];
+    NumPlayers++;
+    Platform::Mutex_Unlock(PlayersMutex);
+
+    RemotePeers[id] = peer;
 }
 
 void LAN::ProcessHostEvent(ENetEvent& event)
@@ -513,62 +742,26 @@ void LAN::ProcessHostEvent(ENetEvent& event)
     switch (event.type)
     {
     case ENET_EVENT_TYPE_CONNECT:
+#ifdef _WIN32
+        if (Private)
         {
-            if ((NumPlayers >= MaxPlayers) || (NumPlayers >= 16))
-            {
-                // game is full, reject connection
-                enet_peer_disconnect(event.peer, 0);
-                break;
-            }
-
-            // client connected; assign player number
-
-            int id;
-            for (id = 0; id < 16; id++)
-            {
-                if (id >= NumPlayers) break;
-                if (Players[id].Status == Player_None) break;
-            }
-
-            if (id < 16)
-            {
-                u8 cmd[11];
-                cmd[0] = Cmd_ClientInit;
-                cmd[1] = (u8)kLANMagic;
-                cmd[2] = (u8)(kLANMagic >> 8);
-                cmd[3] = (u8)(kLANMagic >> 16);
-                cmd[4] = (u8)(kLANMagic >> 24);
-                cmd[5] = (u8)kProtocolVersion;
-                cmd[6] = (u8)(kProtocolVersion >> 8);
-                cmd[7] = (u8)(kProtocolVersion >> 16);
-                cmd[8] = (u8)(kProtocolVersion >> 24);
-                cmd[9] = (u8)id;
-                cmd[10] = MaxPlayers;
-                ENetPacket* pkt = enet_packet_create(cmd, 11, ENET_PACKET_FLAG_RELIABLE);
-                enet_peer_send(event.peer, Chan_Cmd, pkt);
-
-                Platform::Mutex_Lock(PlayersMutex);
-
-                Players[id].ID = id;
-                Players[id].Status = Player_Connecting;
-                Players[id].Address = event.peer->address.host;
-                event.peer->data = &Players[id];
-                NumPlayers++;
-
-                Platform::Mutex_Unlock(PlayersMutex);
-
-                RemotePeers[id] = event.peer;
-            }
-            else
-            {
-                // ???
-                enet_peer_disconnect(event.peer, 0);
-            }
+            if (!Private->Attach(event.peer, true))
+                enet_peer_disconnect_now(event.peer, 0);
+            break;
         }
+#endif
+        AdmitHostPeer(event.peer);
         break;
 
     case ENET_EVENT_TYPE_DISCONNECT:
         {
+#ifdef _WIN32
+            if (Private)
+            {
+                HostedDatagrams.clear();
+                Private->Detach(event.peer);
+            }
+#endif
             Player* player = (Player*)event.peer->data;
             if (!player) break;
 
@@ -576,10 +769,14 @@ void LAN::ProcessHostEvent(ENetEvent& event)
 
             int id = player->ID;
             RemotePeers[id] = nullptr;
+            if (LastHostPeer == event.peer)
+                LastHostPeer = nullptr;
 
+            Platform::Mutex_Lock(PlayersMutex);
             player->ID = 0;
             player->Status = Player_None;
             NumPlayers--;
+            Platform::Mutex_Unlock(PlayersMutex);
 
             // broadcast updated player list
             HostUpdatePlayerList();
@@ -610,7 +807,7 @@ void LAN::ProcessHostEvent(ENetEvent& event)
                     player.Name[31] = '\0';
 
                     Player* hostside = (Player*)event.peer->data;
-                    if (player.ID != hostside->ID)
+                    if (!hostside || player.ID != hostside->ID)
                     {
                         enet_peer_disconnect(event.peer, 0);
                         break;
@@ -626,6 +823,14 @@ void LAN::ProcessHostEvent(ENetEvent& event)
 
                     // broadcast updated player list
                     HostUpdatePlayerList();
+#ifdef _WIN32
+                    if (Private && (ConnectedBitmask & (1 << MyPlayer.ID)))
+                    {
+                        const u8 command = Cmd_PlayerConnect;
+                        SendTo(event.peer, Chan_Cmd,
+                               enet_packet_create(&command, 1, ENET_PACKET_FLAG_RELIABLE));
+                    }
+#endif
                 }
                 break;
 
@@ -664,6 +869,13 @@ void LAN::ProcessClientEvent(ENetEvent& event)
     {
     case ENET_EVENT_TYPE_CONNECT:
         {
+#ifdef _WIN32
+            if (Private)
+            {
+                enet_peer_disconnect_now(event.peer, 0);
+                break;
+            }
+#endif
             // another client is establishing a direct connection to us
 
             int playerid = -1;
@@ -693,6 +905,10 @@ void LAN::ProcessClientEvent(ENetEvent& event)
 
     case ENET_EVENT_TYPE_DISCONNECT:
         {
+#ifdef _WIN32
+            if (Private)
+                Private->Detach(event.peer);
+#endif
             Player* player = (Player*)event.peer->data;
             if (!player) break;
 
@@ -700,6 +916,8 @@ void LAN::ProcessClientEvent(ENetEvent& event)
 
             int id = player->ID;
             RemotePeers[id] = nullptr;
+            if (LastHostPeer == event.peer)
+                LastHostPeer = nullptr;
 
             Platform::Mutex_Lock(PlayersMutex);
             player->Status = Player_Disconnected;
@@ -732,6 +950,9 @@ void LAN::ProcessClientEvent(ENetEvent& event)
 
                     Platform::Mutex_Unlock(PlayersMutex);
 
+#ifdef _WIN32
+                    if (Private) break;
+#endif
                     // establish connections to any new clients
                     for (int i = 0; i < 16; i++)
                     {
@@ -795,9 +1016,13 @@ void LAN::ProcessEvent(ENetEvent& event)
 // 0 = per-frame processing of events and eventual misc. frame
 // 1 = checking if a misc. frame has arrived
 // 2 = waiting for a MP frame
-void LAN::ProcessLAN(int type)
+void LAN::ProcessLAN(int type, int timeoutOverride)
 {
     if (!Host) return;
+#ifdef _WIN32
+    if (Private)
+        Private->Expire();
+#endif
 
     u32 time_last = (u32)Platform::GetMSCount();
 
@@ -810,9 +1035,28 @@ void LAN::ProcessLAN(int type)
         ENetPacket* enetpacket = RXQueue.front();
         MPPacketHeader* header = (MPPacketHeader*)&enetpacket->data[0];
         u32 packettime = header->Magic;
-
-        if ((packettime > time_last) || (packettime < (time_last - 16)))
+        u32 maxAge = 16;
+#ifdef _WIN32
+        const auto* radio = enetpacket->data + sizeof(MPPacketHeader);
+        const bool handshake = Private && IsRadioHandshake(header->Type, radio, header->Length);
+        if (handshake)
         {
+            // A Download Play host can turn RX off between beacons. Give a
+            // late management frame time to reach the next listen window.
+            maxAge = 750;
+        }
+        else if (Private && !IsRadioBeacon(header->Type, radio, header->Length))
+            maxAge = std::max(16, GetRecvTimeout());
+#endif
+        if (time_last - packettime > maxAge)
+        {
+#ifdef _WIN32
+            if (Private)
+            {
+                ++Private->ExpiredRadio;
+                if (handshake) ++Private->ExpiredHandshake;
+            }
+#endif
             RXQueue.pop();
             enet_packet_destroy(enetpacket);
         }
@@ -835,12 +1079,46 @@ void LAN::ProcessLAN(int type)
     }
 
     int timeout = (type == 2) ? MPRecvTimeout : 0;
+#ifdef _WIN32
+    if (type == 2 && Private)
+        timeout = timeoutOverride < 0 ? GetRecvTimeout() : timeoutOverride;
+#endif
     time_last = (u32)Platform::GetMSCount();
 
+    const auto service = [&] (ENetEvent& event) {
+#ifdef _WIN32
+        if (type == 2 && timeout > 0 && Private && !Private->Hosted)
+            return Private->ServiceRadio(Host, &event, timeout);
+#endif
+        return enet_host_service(Host, &event, timeout);
+    };
     ENetEvent event;
-    while (enet_host_service(Host, &event, timeout) > 0)
+    while (service(event) > 0)
     {
-        if (event.type == ENET_EVENT_TYPE_RECEIVE && event.channelID == Chan_MP)
+#ifdef _WIN32
+        if (Private && event.type == ENET_EVENT_TYPE_RECEIVE)
+        {
+            const auto received = Private->Receive(event, IsHost);
+            if (received == PrivateLink::Authenticated)
+                AdmitHostPeer(event.peer);
+        }
+#endif
+        if (event.type == ENET_EVENT_TYPE_RECEIVE && !event.packet)
+        {
+            // Private-room handshake and rejected packets have already been consumed.
+        }
+#ifdef _WIN32
+        else if (event.type == ENET_EVENT_TYPE_RECEIVE && IsHostedDownloadPlay() &&
+                 event.channelID != Chan_Cmd)
+        {
+            auto* packet = event.packet;
+            if (event.channelID == Chan_Hosted && HostedDatagrams.size() < 384 &&
+                packet->dataLength > 0 && packet->dataLength <= 1050)
+                HostedDatagrams.emplace_back(packet->data, packet->data + packet->dataLength);
+            enet_packet_destroy(packet);
+        }
+#endif
+        else if (event.type == ENET_EVENT_TYPE_RECEIVE && event.channelID == Chan_MP)
         {
             MPPacketHeader* header = (MPPacketHeader*)&event.packet->data[0];
 
@@ -849,8 +1127,13 @@ void LAN::ProcessLAN(int type)
                 good = false;
             else if (header->Magic != 0x4946494E)
                 good = false;
-            else if (header->SenderID == MyPlayer.ID)
+            else if (header->SenderID >= 16 || header->SenderID == MyPlayer.ID ||
+                     header->Length > event.packet->dataLength - sizeof(MPPacketHeader))
                 good = false;
+#ifdef _WIN32
+            else if (Private && header->SenderID != static_cast<u32>(IsHost ? 1 : 0))
+                good = false;
+#endif
 
             if (!good)
             {
@@ -858,6 +1141,14 @@ void LAN::ProcessLAN(int type)
             }
             else
             {
+#ifdef _WIN32
+                if (Private)
+                {
+                    ++Private->ReceivedRadio[header->Type & 3];
+                    if (IsRadioHandshake(header->Type, event.packet->data + sizeof(MPPacketHeader), header->Length))
+                        ++Private->ReceivedHandshake;
+                }
+#endif
                 // mark this packet with the time it was received
                 header->Magic = (u32)Platform::GetMSCount();
 
@@ -876,6 +1167,11 @@ void LAN::ProcessLAN(int type)
 
         if (type == 2)
         {
+#ifdef _WIN32
+            if (Private && timeoutOverride >= 0 &&
+                (!Private->Peer || (ConnectedBitmask & ~(1 << MyPlayer.ID)) == 0))
+                return;
+#endif
             u32 time = (u32)Platform::GetMSCount();
             if (time < time_last) return;
             timeout -= (int)(time - time_last);
@@ -891,6 +1187,9 @@ void LAN::Process()
 
     ProcessDiscovery();
     ProcessLAN(0);
+#ifdef _WIN32
+    if (Private) Private->LogRadio(IsHost);
+#endif
 
     FrameCount++;
     if (FrameCount >= 60)
@@ -923,18 +1222,29 @@ void LAN::Begin(int inst)
 
     u8 cmd = Cmd_PlayerConnect;
     ENetPacket* pkt = enet_packet_create(&cmd, 1, ENET_PACKET_FLAG_RELIABLE);
-    enet_host_broadcast(Host, Chan_Cmd, pkt);
+    SendTo(nullptr, Chan_Cmd, pkt);
 }
 
 void LAN::End(int inst)
 {
     if (!Host) return;
 
+#ifdef _WIN32
+    if (Private)
+    {
+        while (!RXQueue.empty())
+        {
+            enet_packet_destroy(RXQueue.front());
+            RXQueue.pop();
+        }
+    }
+#endif
+
     ConnectedBitmask &= ~(1 << MyPlayer.ID);
 
     u8 cmd = Cmd_PlayerDisconnect;
     ENetPacket* pkt = enet_packet_create(&cmd, 1, ENET_PACKET_FLAG_RELIABLE);
-    enet_host_broadcast(Host, Chan_Cmd, pkt);
+    SendTo(nullptr, Chan_Cmd, pkt);
 }
 
 
@@ -942,11 +1252,16 @@ int LAN::SendPacketGeneric(u32 type, u8* packet, int len, u64 timestamp)
 {
     if (!Host) return 0;
 
-    // TODO make the reliable part optional?
-    //u32 flags = ENET_PACKET_FLAG_RELIABLE;
     u32 flags = ENET_PACKET_FLAG_UNSEQUENCED;
+#ifdef _WIN32
+    // Beacons repeat on their own. Download data and the command, reply and
+    // ACK sequence need ordered delivery across the network.
+    if (Private && !IsRadioBeacon(type, packet, len))
+        flags = ENET_PACKET_FLAG_RELIABLE;
+#endif
 
     ENetPacket* enetpacket = enet_packet_create(nullptr, sizeof(MPPacketHeader)+len, flags);
+    if (!enetpacket) return 0;
 
     MPPacketHeader pktheader;
     pktheader.Magic = 0x4946494E;
@@ -958,10 +1273,8 @@ int LAN::SendPacketGeneric(u32 type, u8* packet, int len, u64 timestamp)
     if (len)
         memcpy(&enetpacket->data[sizeof(MPPacketHeader)], packet, len);
 
-    if (((type & 0xFFFF) == 2) && LastHostPeer)
-        enet_peer_send(LastHostPeer, Chan_MP, enetpacket);
-    else
-        enet_host_broadcast(Host, Chan_MP, enetpacket);
+    ENetPeer* recipient = (type & 0xFFFF) == 2 ? LastHostPeer : nullptr;
+    SendTo(recipient, Chan_MP, enetpacket);
     enet_host_flush(Host);
 
     return len;
@@ -1041,38 +1354,77 @@ u16 LAN::RecvReplies(int inst, u8* packets, u64 timestamp, u16 aidmask)
 {
     if (!Host) return 0;
 
+#ifdef _WIN32
+    if (Private) ++Private->ReplyWaits;
+#endif
+
     u16 ret = 0;
     u16 myinstmask = 1 << MyPlayer.ID;
 
     if ((myinstmask & ConnectedBitmask) == ConnectedBitmask)
         return 0;
 
+#ifdef _WIN32
+    const u64 started = Private ? Platform::GetMSCount() : 0;
+#endif
     for (;;)
     {
-        ProcessLAN(2);
+        int timeoutOverride = -1;
+#ifdef _WIN32
+        if (Private)
+        {
+            const auto elapsed = Platform::GetMSCount() - started;
+            const auto budget = static_cast<u64>(std::max(0, GetRecvTimeout()));
+            if (elapsed > budget)
+            {
+                ++Private->MissedReplies;
+                return ret;
+            }
+            // Unrelated packets share the current command's deadline.
+            timeoutOverride = static_cast<int>(budget - elapsed);
+        }
+#endif
+        ProcessLAN(2, timeoutOverride);
         if (RXQueue.empty())
         {
             // no more replies available
+#ifdef _WIN32
+            if (Private && !ret) ++Private->MissedReplies;
+#endif
             return ret;
         }
 
         ENetPacket* enetpacket = RXQueue.front();
         RXQueue.pop();
         MPPacketHeader* header = (MPPacketHeader*)&enetpacket->data[0];
-        bool good = true;
-        if ((header->Type & 0xFFFF) != 2)
-            good = false;
-        else if (header->Timestamp < (timestamp - 32))
-            good = false;
+        const u32 aid = header->Type >> 16;
+        bool blankReply = false;
+#ifdef _WIN32
+        // The DS core sends an empty reply with AID 0 when it has no reply
+        // data for this command. It still ends the wait for this peer.
+        blankReply = Private && header->Type == 2 && header->Length == 0;
+#endif
+        bool stale;
+#ifdef _WIN32
+        // Private sessions can restart the DS radio during Download Play.
+        // Avoid subtracting from an unsigned timestamp near the new epoch.
+        stale = Private ? (header->Timestamp < timestamp && timestamp - header->Timestamp > 32)
+                        : header->Timestamp < (timestamp - 32);
+#else
+        stale = header->Timestamp < (timestamp - 32);
+#endif
+        const bool good = (header->Type & 0xFFFF) == 2 && !stale && aid < 16 && (aid != 0 || blankReply);
 
         if (good)
         {
+#ifdef _WIN32
+            if (blankReply) ++Private->BlankReplies;
+#endif
             u32 len = header->Length;
             if (len)
             {
                 if (len > 1024) len = 1024;
 
-                u32 aid = header->Type >> 16;
                 memcpy(&packets[(aid-1)*1024], &enetpacket->data[sizeof(MPPacketHeader)], len);
 
                 ret |= (1<<aid);

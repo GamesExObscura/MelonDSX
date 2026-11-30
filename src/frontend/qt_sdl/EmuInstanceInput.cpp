@@ -19,11 +19,14 @@
 #include <QKeyEvent>
 #include <SDL2/SDL.h>
 
+#include <iterator>
+
 #include "Platform.h"
 #include "SDL_gamecontroller.h"
 #include "SDL_sensor.h"
 #include "main.h"
 #include "Config.h"
+#include "DoubleShot.h"
 
 using namespace melonDS;
 
@@ -42,6 +45,18 @@ const char* EmuInstance::buttonNames[12] =
     "X",
     "Y"
 };
+
+// Match the DS face button positions to SDL's standard controller layout.
+static constexpr SDL_GameControllerButton StandardGamepadButtons[] =
+{
+    SDL_CONTROLLER_BUTTON_B, SDL_CONTROLLER_BUTTON_A,
+    SDL_CONTROLLER_BUTTON_BACK, SDL_CONTROLLER_BUTTON_START,
+    SDL_CONTROLLER_BUTTON_DPAD_RIGHT, SDL_CONTROLLER_BUTTON_DPAD_LEFT,
+    SDL_CONTROLLER_BUTTON_DPAD_UP, SDL_CONTROLLER_BUTTON_DPAD_DOWN,
+    SDL_CONTROLLER_BUTTON_RIGHTSHOULDER, SDL_CONTROLLER_BUTTON_LEFTSHOULDER,
+    SDL_CONTROLLER_BUTTON_Y, SDL_CONTROLLER_BUTTON_X,
+};
+static_assert(std::size(StandardGamepadButtons) == std::size(EmuInstance::buttonNames));
 
 const char* EmuInstance::hotkeyNames[HK_MAX] =
 {
@@ -66,7 +81,14 @@ const char* EmuInstance::hotkeyNames[HK_MAX] =
     "HK_GuitarGripGreen",
     "HK_GuitarGripRed",
     "HK_GuitarGripYellow",
-    "HK_GuitarGripBlue"
+    "HK_GuitarGripBlue",
+    "HK_GuitarGripStrumUp",
+    "HK_GuitarGripStrumDown",
+    "HK_RotateScreen0",
+    "HK_RotateScreen90",
+    "HK_RotateScreen180",
+    "HK_RotateScreen270",
+    "HK_HotSwapGBACart",
 };
 
 std::shared_ptr<SDL_mutex> EmuInstance::joyMutexGlobal = nullptr;
@@ -123,6 +145,7 @@ void EmuInstance::inputLoadConfig()
         keyMapping[i] = keycfg.GetInt(buttonNames[i]);
         joyMapping[i] = joycfg.GetInt(buttonNames[i]);
     }
+    useStandardGamepad = localCfg.GetBool("Input.UseStandardGamepad");
 
     for (int i = 0; i < HK_MAX; i++)
     {
@@ -162,6 +185,8 @@ void EmuInstance::inputRumbleStop()
 
 float EmuInstance::inputMotionQuery(melonDS::Platform::MotionQueryType type)
 {
+    if (DoubleShot::Owns(this) && DoubleShot::IsController(joystick) && DoubleShot::Connected())
+        return DoubleShot::Motion(static_cast<int>(type));
     float values[3];
     SDL_LockMutex(joyMutex.get());
     if (type <= melonDS::Platform::MotionAccelerationZ)
@@ -214,34 +239,23 @@ float EmuInstance::inputMotionQuery(melonDS::Platform::MotionQueryType type)
 void EmuInstance::setJoystick(int id)
 {
     SDL_LockMutex(joyMutex.get());
-    joystickID = id;
+    joystickID = id < 0 ? 0 : id;
     openJoystick();
     SDL_UnlockMutex(joyMutex.get());
 }
 
 void EmuInstance::openJoystick()
 {
-    if (controller) SDL_GameControllerClose(controller);
+    closeJoystick();
 
-    if (joystick) SDL_JoystickClose(joystick);
-
-    int num = SDL_NumJoysticks();
-    if (num < 1)
-    {
-        controller = nullptr;
-        joystick = nullptr;
-        hasRumble = false;
-        hasAccelerometer = false;
-        hasGyroscope = false;
+    // A virtual controller may appear after the first physical controller.
+    // Keep the selected slot so the next input poll can open it.
+    if (joystickID >= SDL_NumJoysticks())
         return;
-    }
-
-    if (joystickID >= num)
-        joystickID = 0;
 
     joystick = SDL_JoystickOpen(joystickID);
 
-    if (SDL_IsGameController(joystickID))
+    if (joystick && SDL_IsGameController(joystickID))
     {
         controller = SDL_GameControllerOpen(joystickID);
     }
@@ -412,19 +426,81 @@ bool EmuInstance::joystickButtonDown(int val)
     return false;
 }
 
+#ifdef _WIN32
+void EmuInstance::hostedDownloadKey(QKeyEvent* event, bool pressed)
+{
+    const auto key = getEventKeyVal(event);
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        if (keyMapping[i] != key) continue;
+        if (pressed) hostedKeys &= ~(1 << i);
+        else hostedKeys |= 1 << i;
+    }
+    event->accept();
+}
+
+melonDS::u16 EmuInstance::hostedDownloadKeys()
+{
+    SDL_LockMutex(joyMutex.get());
+    const auto mask = hostedKeys & joyInputMask;
+    SDL_UnlockMutex(joyMutex.get());
+    return mask;
+}
+#endif
+
+std::pair<melonDS::u32, SDL_JoystickID> EmuInstance::controllerNavigationInput()
+{
+    SDL_LockMutex(joyMutex.get());
+    // Read buttons and device identity from the same controller. The gameplay
+    // mask can still describe the previous device on the first reconnect poll.
+    u32 buttons = 0;
+    const auto device = joystick ? SDL_JoystickInstanceID(joystick) : -1;
+    if (joystick)
+    {
+        for (int key = 0; key < 12; ++key)
+        {
+            if (key >= 4 && key < 8) continue;
+            const bool pressed = controller && useStandardGamepad && joyMapping[key] == -1
+                ? SDL_GameControllerGetButton(controller, StandardGamepadButtons[key]) != 0
+                : joystickButtonDown(joyMapping[key]);
+            if (pressed) buttons |= 1 << key;
+        }
+    }
+    if (controller)
+    {
+        for (const auto [button, key] : {
+                std::pair{SDL_CONTROLLER_BUTTON_DPAD_RIGHT, 4},
+                std::pair{SDL_CONTROLLER_BUTTON_DPAD_LEFT, 5},
+                std::pair{SDL_CONTROLLER_BUTTON_DPAD_UP, 6},
+                std::pair{SDL_CONTROLLER_BUTTON_DPAD_DOWN, 7}})
+            if (SDL_GameControllerGetButton(controller, button)) buttons |= 1 << key;
+    }
+    else if (joystick)
+    {
+        for (int key = 4; key < 8; ++key)
+            if ((joyMapping[key] & 0xFFFF) != 0xFFFF && joystickButtonDown(joyMapping[key] & 0xFFFF))
+                buttons |= 1 << key;
+    }
+    if ((keyHotkeyMask & (1 << HK_HotSwapGBACart)) ||
+        (joystick && joystickButtonDown(hkJoyMapping[HK_HotSwapGBACart]))) buttons |= 1 << 12;
+    SDL_UnlockMutex(joyMutex.get());
+    return {buttons, device};
+}
+
 void EmuInstance::inputProcess()
 {
     SDL_LockMutex(joyMutex.get());
+    int remote_index = -1;
+    if (DoubleShot::SelectController(this, joystick, remote_index))
+    {
+        closeJoystick();
+        joystickID = remote_index;
+        openJoystick();
+    }
     SDL_JoystickUpdate();
 
-    if (joystick)
-    {
-        if (!SDL_JoystickGetAttached(joystick))
-        {
-            SDL_JoystickClose(joystick);
-            joystick = nullptr;
-        }
-    }
+    if (joystick && !SDL_JoystickGetAttached(joystick))
+        closeJoystick();
     if (!joystick && (SDL_NumJoysticks() > 0))
     {
         openJoystick();
@@ -434,8 +510,13 @@ void EmuInstance::inputProcess()
     if (joystick)
     {
         for (int i = 0; i < 12; i++)
-            if (joystickButtonDown(joyMapping[i]))
+        {
+            const bool pressed = controller && useStandardGamepad && joyMapping[i] == -1
+                ? SDL_GameControllerGetButton(controller, StandardGamepadButtons[i]) != 0
+                : joystickButtonDown(joyMapping[i]);
+            if (pressed)
                 joyInputMask &= ~(1 << i);
+        }
     }
 
     inputMask = keyInputMask & joyInputMask;
@@ -460,6 +541,38 @@ void EmuInstance::touchScreen(int x, int y)
     touchX = x;
     touchY = y;
     isTouching = true;
+}
+
+void EmuInstance::applyTouchInput()
+{
+    const auto* cart = nds->GetGBACart();
+    if (isTouching || !cart || cart->Type() != GBACart::GuitarGrip)
+    {
+        guitarStrumStep = pendingGuitarStrum = 0;
+        if (isTouching) nds->TouchScreen(touchX, touchY);
+        else nds->ReleaseScreen();
+        return;
+    }
+
+    if (hotkeyPressed(HK_GuitarGripStrumUp)) pendingGuitarStrum = -1;
+    if (hotkeyPressed(HK_GuitarGripStrumDown)) pendingGuitarStrum = 1;
+    if (guitarStrumStep == 0 && pendingGuitarStrum)
+    {
+        guitarStrumDirection = pendingGuitarStrum;
+        pendingGuitarStrum = 0;
+        guitarStrumStep = 3;
+    }
+
+    // On Tour displays the DS on its side. Sweep across the middle of the
+    // touch screen in DS coordinates, then lift before the next strum.
+    if (guitarStrumStep > 1)
+    {
+        const int offset = guitarStrumStep == 3 ? -40 : 40;
+        nds->TouchScreen(128 + offset * guitarStrumDirection, 96);
+    }
+    else nds->ReleaseScreen();
+
+    if (guitarStrumStep) --guitarStrumStep;
 }
 
 void EmuInstance::releaseScreen()

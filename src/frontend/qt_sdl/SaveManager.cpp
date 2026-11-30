@@ -18,6 +18,9 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <QMutexLocker>
+#include <QSaveFile>
+#include <QFileInfo>
 
 #include "SaveManager.h"
 #include "Platform.h"
@@ -56,6 +59,7 @@ SaveManager::~SaveManager()
     {
         Running = false;
         wait();
+        CheckFlush();
         FlushSecondaryBuffer();
     }
 
@@ -68,12 +72,15 @@ SaveManager::~SaveManager()
 
 std::string SaveManager::GetPath()
 {
+    const QMutexLocker lock(SecondaryBufferLock);
     return Path;
 }
 
 void SaveManager::SetPath(const std::string& path, bool reload)
 {
+    const QMutexLocker lock(SecondaryBufferLock);
     Path = path;
+    LastWriteError.clear();
 
     if (reload)
     { // If we should load whatever file is at the new path...
@@ -154,7 +161,8 @@ void SaveManager::run()
         if (!Running) return;
 
         // We debounce for two seconds after last flush request to ensure that writing has finished.
-        if (TimeAtLastFlushRequest == 0 || difftime(time(nullptr), TimeAtLastFlushRequest) < 2)
+        const auto requested = TimeAtLastFlushRequest.load();
+        if (requested == 0 || difftime(time(nullptr), requested) < 2)
         {
             continue;
         }
@@ -165,34 +173,50 @@ void SaveManager::run()
 
 void SaveManager::FlushSecondaryBuffer(u8* dst, u32 dstLength)
 {
+    const QMutexLocker lock(SecondaryBufferLock);
     if (!SecondaryBuffer) return;
 
     // When flushing to a file, there's no point in re-writing the exact same data.
-    if (!dst && !NeedsFlush()) return;
+    if (!dst && FlushVersion == PreviousFlushVersion) return;
     // When flushing to memory, we don't know if dst already has any data so we only check that we CAN flush.
     if (dst && dstLength < SecondaryBufferLength) return;
 
-    SecondaryBufferLock->lock();
     if (dst)
     {
         memcpy(dst, SecondaryBuffer.get(), SecondaryBufferLength);
+        return;
     }
     else
     {
-        FileHandle* f = Platform::OpenFile(Path, FileMode::Write);
-        if (f)
+        QSaveFile file(QFileInfo(QString::fromStdString(Path)).absoluteFilePath());
+        const bool written = file.open(QIODevice::WriteOnly) &&
+            file.write(reinterpret_cast<const char*>(SecondaryBuffer.get()), SecondaryBufferLength)
+                == static_cast<qint64>(SecondaryBufferLength) &&
+            file.commit();
+        if (!written)
         {
-            FileWrite(SecondaryBuffer.get(), SecondaryBufferLength, 1, f);
-            Log(LogLevel::Info, "SaveManager: Wrote %u bytes to %s\n", SecondaryBufferLength, Path.c_str());
-            CloseFile(f);
+            const auto error = file.errorString();
+            Log(LogLevel::Error, "SaveManager: Could not write %s: %s\n",
+                Path.c_str(), error.toUtf8().constData());
+            // Keep the save dirty and retry. A transient storage failure must
+            // not replace a valid save or be reported as a completed flush.
+            TimeAtLastFlushRequest = time(nullptr);
+            if (error != LastWriteError)
+            {
+                LastWriteError = error;
+                emit WriteError(file.fileName(), error);
+            }
+            return;
         }
+        LastWriteError.clear();
+        Log(LogLevel::Info, "SaveManager: Wrote %u bytes to %s\n", SecondaryBufferLength, Path.c_str());
     }
     PreviousFlushVersion = FlushVersion;
     TimeAtLastFlushRequest = 0;
-    SecondaryBufferLock->unlock();
 }
 
 bool SaveManager::NeedsFlush()
 {
+    const QMutexLocker lock(SecondaryBufferLock);
     return FlushVersion != PreviousFlushVersion;
 }

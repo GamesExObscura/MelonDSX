@@ -30,6 +30,7 @@
 #include <variant>
 #include <optional>
 #include <list>
+#include <memory>
 
 #include "NDSCart.h"
 #include "GBACart.h"
@@ -37,6 +38,7 @@
 namespace melonDS
 {
 class NDS;
+class MPInterface;
 }
 
 class EmuInstance;
@@ -84,6 +86,9 @@ public:
         msg_ImportSavefile,
 
         msg_EnableCheats,
+#ifdef _WIN32
+        msg_ReplacePrivateLAN,
+#endif
     };
 
     struct Message
@@ -114,9 +119,10 @@ public:
     void emuReset();
 
     int bootROM(const QStringList& filename, QString& errorstr);
-    int bootFirmware(QString& errorstr);
+    int bootFirmware(QString& errorstr, melonDS::u32 titleID = 0);
     int insertCart(const QStringList& filename, bool gba, QString& errorstr);
     void ejectCart(bool gba);
+    int ejectGBACart(QString& errorstr);
     int insertGBAAddon(int type, QString& errorstr);
 
     int saveState(const QString& filename);
@@ -129,6 +135,9 @@ public:
 
     bool emuIsRunning();
     bool emuIsActive();
+#ifdef _WIN32
+    void replacePrivateLAN(std::unique_ptr<melonDS::MPInterface> room, bool externallyPumped = false);
+#endif
 
     void initContext(int win);
     void deinitContext(int win);
@@ -157,6 +166,8 @@ signals:
     void autoScreenSizingChange(int sizing);
 
     void windowFullscreenToggle();
+    void screenRotationChange(int rotation);
+    void windowTogglePianoKeyboard();
 
     void swapScreensToggle();
     void screenEmphasisToggle();
@@ -180,6 +191,9 @@ private:
     EmuStatusKind prevEmuStatus;
     EmuStatusKind emuStatus;
     bool emuActive;
+#ifdef _WIN32
+    bool privateLANExternallyPumped = false;
+#endif
 
     constexpr static int emuPauseStackRunning = 0;
     constexpr static int emuPauseStackPauseThreshold = 1;

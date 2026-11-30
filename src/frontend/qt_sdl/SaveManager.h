@@ -49,6 +49,9 @@ public:
     bool NeedsFlush();
     void FlushSecondaryBuffer(melonDS::u8* dst = nullptr, melonDS::u32 dstLength = 0);
 
+signals:
+    void WriteError(const QString& path, const QString& reason);
+
 private:
     std::string Path;
 
@@ -62,7 +65,8 @@ private:
     std::unique_ptr<melonDS::u8[]> SecondaryBuffer;
     melonDS::u32 SecondaryBufferLength;
 
-    time_t TimeAtLastFlushRequest;
+    std::atomic<time_t> TimeAtLastFlushRequest;
+    QString LastWriteError;
 
     // We keep versions in case the user closes the application before
     // a flush cycle is finished.

@@ -29,6 +29,7 @@
 #include <fstream>
 
 #include <QDateTime>
+#include <QMessageBox>
 
 #include <zstd.h>
 #ifdef ARCHIVE_SUPPORT_ENABLED
@@ -39,6 +40,7 @@
 #include "Platform.h"
 #include "Net.h"
 #include "MPInterface.h"
+#include "WiiDSBridge.h"
 
 #include "NDS.h"
 #include "DSi.h"
@@ -59,6 +61,20 @@ using namespace melonDS::Platform;
 
 
 MainWindow* topWindow = nullptr;
+
+std::unique_ptr<SaveManager> EmuInstance::createSaveManager(const std::string& path)
+{
+    auto manager = std::make_unique<SaveManager>(path);
+    QObject::connect(manager.get(), &SaveManager::WriteError, mainWindow,
+                     [window = mainWindow](const QString& failedPath, const QString& reason) {
+        QMessageBox::critical(window, QObject::tr("Save file could not be written"),
+                              QObject::tr("The save could not be written.\n\n%1\n\n%2\n\n"
+                                          "Keep the game open and make this folder writable. "
+                                          "melonDS will retry the pending save.")
+                                  .arg(failedPath, reason));
+    }, Qt::QueuedConnection);
+    return manager;
+}
 
 const string kWifiSettingsPath = "wfcsettings.bin";
 extern Net net;
@@ -129,6 +145,8 @@ EmuInstance::EmuInstance(int inst) : deleting(false),
 
     net.RegisterInstance(instanceID);
 
+    applyWiiDSSettings();
+
     emuThread = new EmuThread(this);
 
     numWindows = 0;
@@ -160,6 +178,8 @@ EmuInstance::~EmuInstance()
     emuThread->wait();
     delete emuThread;
 
+    WiiDSBridge::Release(this);
+
     net.UnregisterInstance(instanceID);
 
     audioDeInit();
@@ -182,8 +202,29 @@ std::string EmuInstance::instanceFileSuffix()
     return suffix;
 }
 
+void EmuInstance::applyWiiDSSettings()
+{
+    const bool automatic = !wiiDSLaunchOverride.has_value() && localCfg.GetBool("WiiDS.Automatic");
+    const bool enabled = wiiDSLaunchOverride.value_or(localCfg.GetBool("WiiDS.Enabled"));
+    const bool wasEnabled = WiiDSBridge::IsEnabled(this);
+    const bool configured = automatic
+        ? WiiDSBridge::ConfigureAutomatic(this, true, localCfg.GetBool("WiiDS.Diagnostics"))
+        : WiiDSBridge::Configure(this, enabled, localCfg.GetBool("WiiDS.Diagnostics"));
+    if (!configured)
+        Platform::Log(Platform::LogLevel::Warn, "Wii-DS: could not configure this instance's radio\n");
+    else if (!automatic && enabled && !wasEnabled)
+        MPInterface::Get().End(instanceID);
+}
+
+void EmuInstance::setWiiDSLaunchOverride(std::optional<bool> enabled)
+{
+    wiiDSLaunchOverride = enabled;
+    applyWiiDSSettings();
+}
+
 void EmuInstance::createWindow(int id)
 {
+    const bool openingNewWindow = id < 0;
     if (numWindows >= kMaxWindows)
     {
         // TODO
@@ -212,6 +253,8 @@ void EmuInstance::createWindow(int id)
     numWindows++;
 
     emuThread->attachWindow(win);
+    if (openingNewWindow && win != mainWindow)
+        win->setFullscreen(mainWindow->isFullScreen());
 
     // if creating a secondary window, we may need to initialize its OpenGL context here
     if (win->hasOpenGL() && (id != 0))
@@ -690,7 +733,7 @@ std::string EmuInstance::getEffectiveFirmwareSavePath()
 // OR the path to the wi-fi settings.
 void EmuInstance::initFirmwareSaveManager() noexcept
 {
-    firmwareSave = std::make_unique<SaveManager>(getEffectiveFirmwareSavePath() + instanceFileSuffix());
+    firmwareSave = createSaveManager(getEffectiveFirmwareSavePath() + instanceFileSuffix());
 }
 
 std::string EmuInstance::getSavestateName(int slot)
@@ -999,8 +1042,8 @@ Firmware EmuInstance::generateFirmware(int type) noexcept
                     Firmware::ExtendedWifiAccessPoint(),
             };
             firmware.UpdateChecksums();
-            CloseFile(f);
         }
+        CloseFile(f);
     }
 
     customizeFirmware(firmware, true);
@@ -1464,7 +1507,11 @@ void EmuInstance::reset()
         }
     }
 
-    if (!baseROMName.empty())
+    if (dsiWareBootTitle && consoleType == 1)
+    {
+        static_cast<DSi*>(nds)->SetupDSiWareBoot(dsiWareBootTitle);
+    }
+    else if (!baseROMName.empty())
     {
         if (globalCfg.GetBool("Emu.DirectBoot") || nds->NeedsDirectBoot())
         {
@@ -1476,8 +1523,14 @@ void EmuInstance::reset()
 }
 
 
-bool EmuInstance::bootToMenu(QString& errorstr)
+bool EmuInstance::bootToMenu(QString& errorstr, u32 titleID)
 {
+    if (titleID && globalCfg.GetInt("Emu.ConsoleType") != 1)
+    {
+        errorstr = "Select DSi as the console type before launching a DSiWare title.";
+        return false;
+    }
+
     // Keep whatever cart is in the console, if any.
     if (!updateConsole())
     {
@@ -1493,8 +1546,27 @@ bool EmuInstance::bootToMenu(QString& errorstr)
         return false;
     }
 
+    if (titleID)
+    {
+        DSi_NAND::NANDMount mount(static_cast<DSi*>(nds)->GetNAND());
+        u32 version;
+        NDSHeader header{};
+        if (mount)
+            mount.GetTitleInfo(DSiWareTitleIDHigh, titleID, version, &header, nullptr);
+        if (!header.IsDSiWare() || header.DSiTitleIDLow != titleID)
+        {
+            errorstr = QString("DSiWare title %1 is unavailable on the configured NAND. "
+                               "Install it using Manage DSi titles first.")
+                           .arg(titleID, 8, 16, QLatin1Char('0'));
+            return false;
+        }
+    }
+
     initFirmwareSaveManager();
     nds->Reset();
+    dsiWareBootTitle = titleID;
+    if (titleID)
+        static_cast<DSi*>(nds)->SetupDSiWareBoot(titleID);
     setBatteryLevels();
     setDateTime();
     return true;
@@ -1752,12 +1824,17 @@ void EmuInstance::customizeFirmware(Firmware& firmware, bool overridesettings) n
         }
     }
 
-    if (instanceID > 0)
+    // Independent processes can all have frontend instance ID zero. The
+    // exclusive bridge socket slot distinguishes every local virtual DS,
+    // including those processes, without changing stored firmware/config.
+    const unsigned radioID = WiiDSBridge::IsDiscoverable(this)
+        ? WiiDSBridge::IdentitySlot(this) : unsigned(instanceID);
+    if (radioID > 0)
     {
         rep = true;
-        mac[3] += instanceID;
-        mac[4] += instanceID*0x44;
-        mac[5] += instanceID*0x10;
+        mac[3] += radioID;
+        mac[4] += radioID*0x44;
+        mac[5] += radioID*0x10;
     }
 
     if (rep)
@@ -1877,6 +1954,19 @@ bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
         return false;
     }
 
+    if (filelen >= sizeof(NDSHeader))
+    {
+        NDSHeader header;
+        memcpy(&header, filedata.get(), sizeof(header));
+        if (header.IsDSiWare())
+        {
+            if (reset && header.DSiTitleIDLow)
+                return bootToMenu(errorstr, header.DSiTitleIDLow);
+            errorstr = "DSiWare runs from DSi NAND. Open the installed title instead of inserting a cartridge.";
+            return false;
+        }
+    }
+
     ndsSave = nullptr;
 
     baseROMDir = basepath;
@@ -1947,6 +2037,7 @@ bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
 
         initFirmwareSaveManager();
         nds->Reset();
+        dsiWareBootTitle = 0;
 
         if (globalCfg.GetBool("Emu.DirectBoot") || nds->NeedsDirectBoot())
         { // If direct boot is enabled or forced...
@@ -1971,7 +2062,7 @@ bool EmuInstance::loadROM(QStringList filepath, bool reset, QString& errorstr)
     }
 
     cartType = 0;
-    ndsSave = std::make_unique<SaveManager>(savname);
+    ndsSave = createSaveManager(savname);
 
     return true; // success
 }
@@ -2036,16 +2127,15 @@ bool EmuInstance::loadGBAROM(QStringList filepath, QString& errorstr)
         return false;
     }
 
-    gbaSave = nullptr;
-
-    baseGBAROMDir = basepath;
-    baseGBAROMName = romname;
-    baseGBAAssetName = romname.substr(0, romname.rfind('.'));
+    if (!flushGBASave(errorstr))
+        return false;
+    const auto assetName = romname.substr(0, romname.rfind('.'));
 
     u32 savelen = 0;
     std::unique_ptr<u8[]> savedata = nullptr;
 
-    std::string savname = getAssetPath(true, localCfg.GetString("SaveFilePath"), ".sav");
+    const auto saveDirectory = localCfg.GetString("SaveFilePath");
+    std::string savname = getAssetPath(true, saveDirectory.empty() ? basepath : saveDirectory, ".sav", assetName);
     std::string origsav = savname;
     savname += instanceFileSuffix();
 
@@ -2062,6 +2152,7 @@ bool EmuInstance::loadGBAROM(QStringList filepath, QString& errorstr)
     }
     else if (!Platform::CheckFileWritable(savname))
     {
+        CloseFile(sav);
         errorstr = getSavErrorString(savname, true);
         return false;
     }
@@ -2086,11 +2177,15 @@ bool EmuInstance::loadGBAROM(QStringList filepath, QString& errorstr)
         return false;
     }
 
+    gbaSave = nullptr;
+    baseGBAROMDir = basepath;
+    baseGBAROMName = romname;
+    baseGBAAssetName = assetName;
     gbaCartType = 0;
     if (emuIsActive())
     {
         nds->SetGBACart(std::move(cart));
-        gbaSave = std::make_unique<SaveManager>(savname);
+        gbaSave = createSaveManager(savname);
     }
     else
     {
@@ -2101,17 +2196,37 @@ bool EmuInstance::loadGBAROM(QStringList filepath, QString& errorstr)
     return true;
 }
 
-void EmuInstance::loadGBAAddon(int type, QString& errorstr)
+bool EmuInstance::flushGBASave(QString& errorstr)
 {
-    if (consoleType == 1) return;
+    if (!gbaSave)
+        return true;
+    gbaSave->CheckFlush();
+    gbaSave->FlushSecondaryBuffer();
+    if (!gbaSave->NeedsFlush())
+        return true;
+    errorstr = QString("Could not save the current GBA cartridge to %1. Resolve the save error and try again.")
+        .arg(QString::fromStdString(gbaSave->GetPath()));
+    return false;
+}
+
+bool EmuInstance::loadGBAAddon(int type, QString& errorstr)
+{
+    if (consoleType == 1)
+    {
+        errorstr = "The DSi doesn't have a GBA slot.";
+        return false;
+    }
 
     auto cart = GBACart::LoadAddon(type, this);
     if (!cart)
     {
         errorstr = "Failed to load the GBA addon.";
-        return;
+        return false;
     }
 
+    if (!flushGBASave(errorstr))
+        return false;
+    gbaSave = nullptr;
     if (emuIsActive())
     {
         nds->SetGBACart(std::move(cart));
@@ -2122,11 +2237,11 @@ void EmuInstance::loadGBAAddon(int type, QString& errorstr)
         changeGBACart = true;
     }
 
-    gbaSave = nullptr;
     gbaCartType = type;
     baseGBAROMDir = "";
     baseGBAROMName = "";
     baseGBAAssetName = "";
+    return true;
 }
 
 void EmuInstance::ejectGBACart()
@@ -2174,6 +2289,8 @@ QString EmuInstance::gbaAddonName(int addon)
         return "Motion Pack (Retail)";
     case GBAAddon_GuitarGrip:
         return "Guitar Grip";
+    case GBAAddon_EasyPiano:
+        return "Easy Piano";
     }
 
     return "???";

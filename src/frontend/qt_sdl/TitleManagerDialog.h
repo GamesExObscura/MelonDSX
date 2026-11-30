@@ -88,6 +88,7 @@ public:
 private slots:
     void done(int r);
 
+    void on_btnLaunchTitle_clicked();
     void on_btnImportTitle_clicked();
     void onImportTitleFinished(int res);
     void on_btnDeleteTitle_clicked();

@@ -794,6 +794,28 @@ u8 CartGuitarGrip::SRAMRead(u32 addr)
         | (Platform::Addon_KeyDown(Platform::KeyGuitarGripBlue, UserData) ? 0x08 : 0));
 }
 
+CartEasyPiano::CartEasyPiano(void* userdata) : CartCommon(EasyPiano), UserData(userdata)
+{
+}
+
+u16 CartEasyPiano::ROMRead(u32 addr) const
+{
+    constexpr u16 IdleKeys = 0xE7FF;
+    // The SDK checks that the header identification word matches the mirror.
+    if (addr == 0x08000000 || addr == 0x080000BE || addr == 0x0801FFFE)
+        return IdleKeys;
+    // The Option Pak type is the byte at 0x080000B5.
+    if (addr == 0x080000B4)
+        return 0x075A;
+    if (addr != 0x09FFFFFE)
+        return static_cast<u16>(addr >> 1) & IdleKeys;
+
+    // Keys are active-low, with bits 11 and 12 permanently pulled low.
+    const u16 notes = Platform::Addon_PianoKeys(UserData);
+    const u16 pressed = (notes & 0x07FF) | ((notes & 0x1800) << 2);
+    return IdleKeys & ~pressed;
+}
+
 GBACartSlot::GBACartSlot(melonDS::NDS& nds, std::unique_ptr<CartCommon>&& cart) noexcept : NDS(nds), Cart(std::move(cart))
 {
 }
@@ -933,6 +955,9 @@ std::unique_ptr<CartCommon> LoadAddon(int type, void* userdata)
         break;
     case GBAAddon_GuitarGrip:
         cart = std::make_unique<CartGuitarGrip>(userdata);
+        break;
+    case GBAAddon_EasyPiano:
+        cart = std::make_unique<CartEasyPiano>(userdata);
         break;
     default:
         Log(LogLevel::Warn, "GBACart: !! invalid addon type %d\n", type);

@@ -20,6 +20,7 @@
 
 #include "CameraManager.h"
 #include "Config.h"
+#include "DoubleShot.h"
 
 using namespace melonDS;
 
@@ -309,6 +310,7 @@ void CameraManager::init()
 
 void CameraManager::deInit()
 {
+    stop();
     if (inputType == 2)
     {
         if (camDevice)
@@ -330,6 +332,7 @@ void CameraManager::start()
 {
     if (startNum == 1) return;
     startNum = 1;
+    DoubleShot::CameraUsers(1);
 
     if (inputType == 2)
     {
@@ -341,6 +344,7 @@ void CameraManager::stop()
 {
     if (startNum == 0) return;
     startNum = 0;
+    DoubleShot::CameraUsers(-1);
 
     if (inputType == 2)
     {
@@ -372,6 +376,7 @@ void CameraManager::setXFlip(bool flip)
 
 void CameraManager::captureFrame(u32* frame, int width, int height, bool yuv)
 {
+    if (DoubleShot::Camera(frame, width, height, yuv, xFlip)) return;
     frameMutex.lock();
 
     if ((width == frameWidth) &&

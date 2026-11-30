@@ -20,8 +20,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <QApplication>
 #include <QCommandLineParser>
+#include "NDS_Header.h"
 #include <QStringList>
 
 #include "CLI.h"
@@ -33,7 +33,7 @@ using melonDS::Platform::LogLevel;
 namespace CLI
 {
 
-CommandLineOptions* ManageArgs(QApplication& melon)
+CommandLineOptions* ManageArgs(const QStringList& arguments)
 {
     QCommandLineParser parser;
     parser.addHelpOption();
@@ -43,19 +43,45 @@ CommandLineOptions* ManageArgs(QApplication& melon)
 
     parser.addOption(QCommandLineOption({"b", "boot"}, "Whether to boot firmware on startup. Defaults to \"auto\" (boot if NDS rom given)", "auto/always/never", "auto"));
     parser.addOption(QCommandLineOption({"f", "fullscreen"}, "Start melonDS in fullscreen mode"));
+    parser.addOption(QCommandLineOption("wii-ds", "Use the native Dolphin Wii-DS radio backend for this launch"));
+    parser.addOption(QCommandLineOption("no-wii-ds", "Disable the Wii-DS radio backend for this launch"));
+    parser.addOption(QCommandLineOption("dsi-title", "Launch an installed DSiWare title from NAND", "hex-id"));
 
 #ifdef ARCHIVE_SUPPORT_ENABLED
     parser.addOption(QCommandLineOption({"a", "archive-file"}, "Specify file to load inside an archive given (NDS)", "rom"));
     parser.addOption(QCommandLineOption({"A", "archive-file-gba"}, "Specify file to load inside an archive given (GBA)", "rom"));
 #endif
 
-    parser.process(melon);
+    parser.process(arguments);
 
     CommandLineOptions* options = new CommandLineOptions;
 
     options->fullscreen = parser.isSet("fullscreen");
+    if (parser.isSet("wii-ds") && parser.isSet("no-wii-ds"))
+    {
+        Log(LogLevel::Error, "Use either --wii-ds or --no-wii-ds, not both\n");
+        exit(1);
+    }
+    if (parser.isSet("wii-ds")) options->wiiDS = true;
+    if (parser.isSet("no-wii-ds")) options->wiiDS = false;
 
     QStringList posargs = parser.positionalArguments();
+    if (parser.isSet("dsi-title"))
+    {
+        QString id = parser.value("dsi-title").trimmed();
+        if (id.startsWith("0x", Qt::CaseInsensitive))
+            id.remove(0, 2);
+        bool valid = false;
+        const quint64 title = id.toULongLong(&valid, 16);
+        if (!valid || static_cast<quint32>(title) == 0 ||
+            (id.size() != 8 && (id.size() != 16 || (title >> 32) != melonDS::DSiWareTitleIDHigh)) ||
+            !posargs.isEmpty() || parser.value("boot") == "never")
+        {
+            Log(LogLevel::Error, "Use --dsi-title with an installed DSiWare hex ID and no ROM arguments.\n");
+            exit(1);
+        }
+        options->dsiTitle = static_cast<quint32>(title);
+    }
     switch (posargs.size())
     {
         default:

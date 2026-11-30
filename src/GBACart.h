@@ -36,6 +36,7 @@ enum CartType
     MotionPakHomebrew = 0x203,
     MotionPakRetail = 0x204,
     GuitarGrip = 0x205,
+    EasyPiano = 0x206,
 };
 
 // See https://problemkaputt.de/gbatek.htm#gbacartridgeheader for details
@@ -244,6 +245,16 @@ public:
 
     u16 ROMRead(u32 addr) const override;
     u8 SRAMRead(u32 addr) override;
+
+private:
+    void* UserData;
+};
+
+class CartEasyPiano : public CartCommon
+{
+public:
+    explicit CartEasyPiano(void* userdata);
+    u16 ROMRead(u32 addr) const override;
 
 private:
     void* UserData;

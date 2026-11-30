@@ -7,6 +7,10 @@ set(SOURCES_QT_SDL
     main_shaders.h
     Screen.cpp
     Window.cpp
+    PianoKeyboard.cpp
+    Slot2ControllerNavigation.cpp
+    Slot2Startup.cpp
+    UpdateChecker.cpp
     EmuInstance.cpp
     EmuInstanceAudio.cpp
     EmuInstanceInput.cpp
@@ -92,6 +96,17 @@ fix_interface_includes(PkgConfig::SDL2 PkgConfig::LibArchive)
 add_compile_definitions(ARCHIVE_SUPPORT_ENABLED)
 
 add_executable(melonDS ${SOURCES_QT_SDL})
+if(WIN32)
+    set(DOUBLE_SHOT_SOURCE "${CMAKE_SOURCE_DIR}/externals/double-shot")
+    target_sources(melonDS PRIVATE DoubleShot.cpp "${DOUBLE_SHOT_SOURCE}/AllyLan.cpp")
+    target_compile_features(melonDS PRIVATE cxx_std_20)
+    set_source_files_properties(DoubleShot.cpp "${DOUBLE_SHOT_SOURCE}/AllyLan.cpp"
+        PROPERTIES COMPILE_DEFINITIONS "_WIN32_WINNT=0x0A00;WINVER=0x0A00;NTDDI_VERSION=0x0A000000")
+    target_compile_definitions(melonDS PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    target_include_directories(melonDS PRIVATE "${DOUBLE_SHOT_SOURCE}")
+    target_compile_definitions(melonDS PRIVATE MELONDSX_DOUBLE_SHOT DOUBLE_SHOT_PRIVATE CEMUX_ALLY_CLEAN_MIC CEMUX_ALLY_CAMERA CEMUX_ALLY_DOUBLE_SHOT_TUNED CEMUX_ALLY_AMIIBO)
+    target_link_libraries(melonDS PRIVATE cabinet crypt32 bcrypt ws2_32)
+endif()
 
 add_subdirectory("../../net"
     ${CMAKE_BINARY_DIR}/net)
@@ -99,9 +114,15 @@ add_subdirectory("../../net"
 target_link_libraries(melonDS PRIVATE net-utils)
 
 if (WIN32)
+    target_compile_features(melonDS PRIVATE cxx_std_20)
     target_link_libraries(melonDS PUBLIC opengl32)
+    target_link_libraries(melonDS PRIVATE ws2_32 bcrypt iphlpapi)
 
     target_sources(melonDS PRIVATE
+        PrivateRoom/HostedDownloadSeat.cpp
+        PrivateRoom/HostedDownloadView.cpp
+        PrivateRoom/QtPrivateRoom.cpp
+        PrivateRoom/WiiDSLan.cpp
         ../duckstation/gl/context_wgl.cpp
 
         ../glad/glad_wgl.c
@@ -200,7 +221,7 @@ if (WIN32)
         target_compile_definitions(melonDS PRIVATE WIN32_PORTABLE)
     endif()
 
-    string(REPLACE . , MELON_RC_VERSION ${melonDS_VERSION})
+    string(REPLACE . , MELON_RC_VERSION "${MELONDSX_VERSION}.0")
     configure_file("${CMAKE_SOURCE_DIR}/res/melon.rc.in" "${CMAKE_BINARY_DIR}/res/melon.rc")
     target_sources(melonDS PUBLIC "${CMAKE_BINARY_DIR}/res/melon.rc")
     target_include_directories(melonDS PRIVATE "${CMAKE_BINARY_DIR}/res")
@@ -215,7 +236,9 @@ if (WIN32)
 
 
     target_link_libraries(melonDS PRIVATE ws2_32 iphlpapi)
-    set_target_properties(melonDS PROPERTIES WIN32_EXECUTABLE $<IF:$<CONFIG:Debug>,OFF,ON>)
+    set_target_properties(melonDS PROPERTIES
+        OUTPUT_NAME melonDSX
+        WIN32_EXECUTABLE $<IF:$<CONFIG:Debug>,OFF,ON>)
 
     if (MINGW)
         configure_file("${CMAKE_SOURCE_DIR}/res/xp.manifest.in" "${CMAKE_BINARY_DIR}/res/xp.manifest")

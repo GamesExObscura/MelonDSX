@@ -66,6 +66,7 @@ public:
     void updateMouseTimer();
     QTimer* mouseTimer;
     QSize screenGetMinSize(int factor);
+    QRect topScreenBounds() const;
 
     void osdSetEnabled(bool enabled);
     void osdAddMessage(unsigned int color, const char* msg);
@@ -93,7 +94,7 @@ protected:
     ScreenLayout layout;
     float screenMatrix[kMaxScreenTransforms][6];
     int screenKind[kMaxScreenTransforms];
-    int numScreens;
+    int numScreens = 0;
 
     bool touching = false;
 

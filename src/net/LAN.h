@@ -23,6 +23,7 @@
 #include <vector>
 #include <map>
 #include <queue>
+#include <memory>
 
 #include <enet/enet.h>
 
@@ -87,6 +88,20 @@ public:
     void EndDiscovery();
     bool StartHost(const char* player, int numplayers);
     bool StartClient(const char* player, const char* host);
+#ifdef _WIN32
+    bool StartPrivateHost(const char* player, const char* address, u16 port, std::string passphrase,
+                          bool hostedDownloadPlay = false);
+    bool StartPrivateClient(const char* player, const char* host, u16 port, std::string passphrase,
+                            bool hostedDownloadPlay = false);
+    bool IsPrivate() const { return Private != nullptr; }
+    bool IsHostedDownloadPlay() const;
+    bool HasHostedPeer() const;
+    u64 HostedPeerGeneration() const;
+    void FlushHostedDatagrams();
+    MPInterface& HostedRadio();
+    void SendHostedDatagram(const u8* data, size_t size);
+    std::vector<std::vector<u8>> TakeHostedDatagrams();
+#endif
     void EndSession();
 
     std::map<u32, DiscoveryData> GetDiscoveryList();
@@ -137,6 +152,16 @@ private:
 
     u32 FrameCount;
 
+#ifdef _WIN32
+    struct PrivateLink;
+    std::unique_ptr<PrivateLink> Private;
+    std::vector<std::vector<u8>> HostedDatagrams;
+#endif
+    bool StartHostOn(const char* player, int numplayers, const char* address, u16 port);
+    bool StartClientOn(const char* player, const char* host, u16 port);
+    void SendTo(ENetPeer* peer, u8 channel, ENetPacket* packet);
+    void AdmitHostPeer(ENetPeer* peer);
+
     void ProcessDiscovery();
 
     void HostUpdatePlayerList();
@@ -145,7 +170,7 @@ private:
     void ProcessHostEvent(ENetEvent& event);
     void ProcessClientEvent(ENetEvent& event);
     void ProcessEvent(ENetEvent& event);
-    void ProcessLAN(int type);
+    void ProcessLAN(int type, int timeoutOverride = -1);
 
     int SendPacketGeneric(u32 type, u8* packet, int len, u64 timestamp);
     int RecvPacketGeneric(u8* packet, bool block, u64* timestamp);

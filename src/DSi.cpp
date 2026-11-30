@@ -413,6 +413,24 @@ void DSi::DecryptModcryptArea(u32 offset, u32 size, const u8* iv)
     }
 }
 
+void DSi::SetupDSiWareBoot(u32 titleID) noexcept
+{
+    // The stock DSi Launcher consumes a TLNC request in RAM on warm boot.
+    // This is the same mechanism used by the melonDS DS libretro frontend.
+    std::array<u8, 0x20> request{'T', 'L', 'N', 'C', 1, 0x18};
+    for (unsigned byte = 0; byte < 4; ++byte)
+    {
+        request[0x10 + byte] = static_cast<u8>(titleID >> (8 * byte));
+        request[0x14 + byte] = static_cast<u8>(DSiWareTitleIDHigh >> (8 * byte));
+    }
+    request[0x18] = 0x17; // Enable warm boot and launch a NAND title.
+    const u16 crc = CRC16(request.data() + 8, request[5], 0xFFFF);
+    request[6] = static_cast<u8>(crc);
+    request[7] = static_cast<u8>(crc >> 8);
+    memcpy(MainRAM + 0x300, request.data(), request.size());
+    I2C.GetBPTWL()->SetBootFlag(1);
+}
+
 void DSi::SetupDirectBoot()
 {
     bool dsmode = false;

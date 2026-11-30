@@ -23,8 +23,10 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <QApplication>
+#include "DoubleShot.h"
 #include <QStyle>
 #include <QMessageBox>
 #include <QMenuBar>
@@ -36,7 +38,11 @@
 #include <QVector>
 #include <QCommandLineParser>
 #include <QStandardPaths>
-#ifndef _WIN32
+#ifdef _WIN32
+#include <qt_windows.h>
+#include <shellapi.h>
+#include <tlhelp32.h>
+#else
 #include <QGuiApplication>
 #include <QSocketNotifier>
 #include <unistd.h>
@@ -51,6 +57,7 @@
 
 #include "main.h"
 #include "version.h"
+#include "UpdateChecker.h"
 
 #include "Config.h"
 
@@ -83,6 +90,30 @@ Net net;
 
 
 QElapsedTimer sysTimer;
+
+#ifdef _WIN32
+static bool HandheldCompanionRunning()
+{
+    const HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return false;
+
+    PROCESSENTRY32W process{};
+    process.dwSize = sizeof(process);
+    bool found = false;
+    for (BOOL available = Process32FirstW(snapshot, &process); available;
+         available = Process32NextW(snapshot, &process))
+    {
+        if (lstrcmpiW(process.szExeFile, L"HandheldCompanion.exe") == 0)
+        {
+            found = true;
+            break;
+        }
+    }
+    CloseHandle(snapshot);
+    return found;
+}
+#endif
 
 
 void NetInit()
@@ -223,6 +254,11 @@ void setMPInterface(MPInterfaceType type)
     // TODO: different settings per interface?
     MPInterface::Get().SetRecvTimeout(Config::GetGlobalTable().GetInt("MP.RecvTimeout"));
 
+    updateMPInterfaceMenus();
+}
+
+void updateMPInterfaceMenus()
+{
     // update UI appropriately
     // TODO: decide how to deal with multi-window when it becomes a thing
     for (int i = 0; i < kMaxEmuInstances; i++)
@@ -231,7 +267,7 @@ void setMPInterface(MPInterfaceType type)
         if (!inst) continue;
 
         MainWindow* win = inst->getMainWindow();
-        if (win) win->updateMPInterface(type);
+        if (win) win->updateMPInterface(MPInterface::GetType());
     }
 }
 
@@ -240,6 +276,7 @@ void setMPInterface(MPInterfaceType type)
 MelonApplication::MelonApplication(int& argc, char** argv)
     : QApplication(argc, argv)
 {
+    setApplicationDisplayName(QStringLiteral(MELONDS_DISPLAY_NAME));
 #if !defined(Q_OS_APPLE)
     setWindowIcon(QIcon(":/melon-icon"));
     #if defined(Q_OS_UNIX)
@@ -281,20 +318,64 @@ int main(int argc, char** argv)
     qputenv("QT_QPA_PLATFORM", "windows:darkmode=2");
 #endif
 
-    printf("melonDS " MELONDS_VERSION "\n");
+    printf(MELONDS_DISPLAY_NAME " " MELONDS_VERSION "\n");
     printf(MELONDS_URL "\n");
 
     // easter egg - not worth checking other cases for something so dumb
     if (argc != 0 && (!strcasecmp(argv[0], "derpDS") || !strcasecmp(argv[0], "./derpDS")))
         printf("did you just call me a derp???\n");
 
-    MelonApplication melon(argc, argv);
+    // Qt removes its own options from argv. Keep the Windows entry point's
+    // original pointers intact so it can free each argument once on exit.
+    std::vector<char*> appArgv(argv, argv + argc + 1);
+    int appArgc = argc;
+    MelonApplication melon(appArgc, appArgv.data());
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_OFFLINE_CHECK"))
+        return DoubleShot::Verify() ? 0 : 1;
+    QCoreApplication::setApplicationVersion(QStringLiteral(MELONDSX_VERSION));
     pathInit();
 
-    CLI::CommandLineOptions* options = CLI::ManageArgs(melon);
+    QStringList launchArgs = melon.arguments();
+#ifdef _WIN32
+    // Read Windows paths in UTF-16 and retain only the arguments Qt left for us.
+    int wideArgc = 0;
+    auto* wideArgv = CommandLineToArgvW(GetCommandLineW(), &wideArgc);
+    if (wideArgv && wideArgc == argc)
+    {
+        QStringList filtered;
+        for (int i = 0; i < argc && filtered.size() < appArgc; ++i)
+        {
+            if (argv[i] == appArgv[filtered.size()])
+                filtered.push_back(QString::fromWCharArray(wideArgv[i]));
+        }
+        if (filtered.size() == appArgc)
+            launchArgs = std::move(filtered);
+    }
+    if (wideArgv) LocalFree(wideArgv);
+#endif
+    CLI::CommandLineOptions* options = CLI::ManageArgs(launchArgs);
+
+    if (!Config::Load())
+        QMessageBox::critical(nullptr,
+                              "melonDS",
+                              "Unable to write to config.\nPlease check the write permissions of the folder you placed melonDS in.");
 
     // http://stackoverflow.com/questions/14543333/joystick-wont-work-using-sdl
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+
+#ifdef _WIN32
+    if (HandheldCompanionRunning())
+    {
+        // Route Handheld Companion's virtual Xbox and DualShock pads through
+        // XInput and DirectInput before SDL chooses a driver for each device.
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_RAWINPUT, "0", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_PS4, "0", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_HIDAPI_XBOX, "0", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_WGI, "0", SDL_HINT_OVERRIDE);
+        SDL_SetHintWithPriority(SDL_HINT_JOYSTICK_THREAD, "1", SDL_HINT_DEFAULT);
+        printf("Handheld Companion detected: using Windows XInput and DirectInput.\n");
+    }
+#endif
 
     SDL_SetHint(SDL_HINT_APP_NAME, "melonDS");
 
@@ -302,7 +383,7 @@ int main(int argc, char** argv)
     {
         printf("SDL couldn't init rumble\n");
     }
-    if (SDL_Init(SDL_INIT_JOYSTICK) < 0)
+    if (SDL_Init(SDL_INIT_GAMECONTROLLER) < 0)
     {
         printf("SDL couldn't init joystick\n");
     }
@@ -324,11 +405,6 @@ int main(int argc, char** argv)
 
     SDL_InitSubSystem(SDL_INIT_VIDEO);
     SDL_EnableScreenSaver(); SDL_DisableScreenSaver();
-
-    if (!Config::Load())
-        QMessageBox::critical(nullptr,
-                              "melonDS",
-                              "Unable to write to config.\nPlease check the write permissions of the folder you placed melonDS in.");
 
     camStarted[0] = false;
     camStarted[1] = false;
@@ -357,6 +433,7 @@ int main(int argc, char** argv)
     NetInit();
 
     createEmuInstance();
+    emuInstances[0]->setWiiDSLaunchOverride(options->wiiDS);
 
     {
         MainWindow* win = emuInstances[0]->getMainWindow();
@@ -380,12 +457,16 @@ int main(int argc, char** argv)
 
         if (memberSyntaxUsed) printf("Warning: use the a.zip|b.nds format at your own risk!\n");
 
-        win->preloadROMs(dsfile, gbafile, options->boot);
+        if (options->dsiTitle)
+            win->launchDSiTitle(options->dsiTitle);
+        else
+            win->preloadROMs(dsfile, gbafile, options->boot);
 
         if (options->fullscreen)
-            win->toggleFullscreen();
+            emuInstances[0]->doOnAllWindows([](MainWindow* window) { window->setFullscreen(true); });
     }
 
+    UpdateChecker::instance().scheduleStartupCheck(emuInstances[0]->getMainWindow());
     int ret = melon.exec();
 
     delete options;

@@ -180,6 +180,20 @@ void TitleManagerDialog::done(int r)
     closeDlg();
 }
 
+void TitleManagerDialog::on_btnLaunchTitle_clicked()
+{
+    auto* item = ui->lstTitleList->currentItem();
+    if (!item)
+        return;
+    auto* window = static_cast<MainWindow*>(parentWidget());
+    const auto titleID = static_cast<u32>(item->data(Qt::UserRole).toULongLong());
+    // Release the title manager's FAT mount before the emulator opens the NAND.
+    connect(this, &QObject::destroyed, window, [window, titleID] {
+        window->launchDSiTitle(titleID);
+    }, Qt::QueuedConnection);
+    accept();
+}
+
 void TitleManagerDialog::on_btnImportTitle_clicked()
 {
     TitleImportDialog* importdlg = new TitleImportDialog(this, importAppPath, &importTmdData, importReadOnly, nandmount);
@@ -240,6 +254,7 @@ void TitleManagerDialog::on_btnDeleteTitle_clicked()
 
 void TitleManagerDialog::on_lstTitleList_currentItemChanged(QListWidgetItem* cur, QListWidgetItem* prev)
 {
+    ui->btnLaunchTitle->setEnabled(cur != nullptr);
     if (!cur)
     {
         ui->btnImportTitleData->setEnabled(false);

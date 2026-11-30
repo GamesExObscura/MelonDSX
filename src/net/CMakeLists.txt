@@ -9,11 +9,19 @@ add_library(net-utils STATIC
     LAN.cpp
     Netplay.cpp
     MPInterface.cpp
+    WiiDSBridge.cpp
 )
 
 target_include_directories(net-utils PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}"
     "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
+if (WIN32)
+    target_sources(net-utils PRIVATE HostedDownloadPlay.cpp)
+    target_link_libraries(net-utils PRIVATE PkgConfig::Zstd)
+    target_compile_features(net-utils PRIVATE cxx_std_20)
+    target_link_libraries(net-utils PRIVATE bcrypt)
+endif()
 
 option(USE_SYSTEM_LIBSLIRP "Use system libslirp instead of the bundled version" OFF)
 if (USE_SYSTEM_LIBSLIRP)

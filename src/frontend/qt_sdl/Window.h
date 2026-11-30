@@ -40,6 +40,7 @@
 
 class EmuInstance;
 class EmuThread;
+class PianoKeyboard;
 
 const int kMaxRecentROMs = 10;
 
@@ -117,7 +118,15 @@ public:
     void saveEnabled(bool enabled);
 
     void toggleFullscreen();
+    void setFullscreen(bool enabled);
+    void showFullscreenMenuAt(const QRect& topScreen, const QPoint& pointer);
 
+public slots:
+    void onRotateScreen(int rotation);
+    void onHotSwapGBACart();
+    void onTogglePianoKeyboard();
+
+public:
     bool hasOpenGL() { return hasOGL; }
     GL::Context* getOGLContext();
     void initOpenGL();
@@ -128,13 +137,18 @@ public:
     void drawScreenGL();
 
     bool preloadROMs(QStringList file, QStringList gbafile, bool boot);
-    QStringList splitArchivePath(const QString& filename, bool useMemberSyntax);
+    bool launchDSiTitle(melonDS::u32 titleID);
+#ifdef _WIN32
+    void setHostedDownloadView(QWidget* view);
+    bool eventFilter(QObject* object, QEvent* event) override;
+#endif
+    QStringList splitArchivePath(const QString& filename, bool useMemberSyntax, QWidget* dialogParent = nullptr);
 
     void onAppStateChanged(Qt::ApplicationState state);
 
     void onFocusIn();
     void onFocusOut();
-    bool isFocused() { return focused; }
+    bool isFocused() const;
 
     void osdAddMessage(unsigned int color, const char* msg);
 
@@ -166,6 +180,7 @@ private slots:
     void onEjectCart();
     void onInsertGBACart();
     void onInsertGBAAddon();
+    void onSlot2StartupPreset();
     void onEjectGBACart();
     void onSaveState();
     void onLoadState();
@@ -251,9 +266,15 @@ private:
     void updateRecentFilesMenu();
 
     bool verifySetup();
-    QString pickFileFromArchive(QString archiveFileName);
-    QStringList pickROM(bool gba);
+    bool bootROMWithSlot2(const QStringList& file, QString& error, bool explicitGBA = false);
+    bool prepareSlot2Startup(const QStringList& file, QString& error, bool explicitGBA = false);
+    QString pickFileFromArchive(QString archiveFileName, QWidget* dialogParent = nullptr);
+    QStringList pickROM(bool gba, QWidget* dialogParent = nullptr);
+    bool restoreWindowPlacement();
+    void saveWindowPlacement();
     void updateCartInserted(bool gba);
+    void updatePianoMenu();
+    void setPianoWindowVisible(bool visible);
 
     void createScreenPanel();
 
@@ -268,6 +289,11 @@ private:
 
     int windowID;
     bool enabledSaved;
+    PianoKeyboard* pianoWindow = nullptr;
+    QAction* actShowPiano = nullptr;
+    QAction* actFullscreen = nullptr;
+    QMenuBar* fullscreenMenu = nullptr;
+    QTimer fullscreenMenuTimer;
 
     bool focused;
 
@@ -289,6 +315,8 @@ public:
     QAction* actInsertCart;
     QAction* actEjectCart;
     QAction* actCurrentGBACart;
+    QAction* actHotSwapGBACart;
+    QAction* actSlot2StartupPreset;
     QAction* actInsertGBACart;
     QList<QAction*> actInsertGBAAddon;
     QAction* actEjectGBACart;
@@ -302,6 +330,9 @@ public:
     QAction* actPause;
     QAction* actReset;
     QAction* actStop;
+#ifdef _WIN32
+    QWidget* hostedDownloadView = nullptr;
+#endif
     QAction* actFrameStep;
     QAction* actPowerManagement;
     QAction* actDateTime;

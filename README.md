@@ -1,71 +1,48 @@
-<p align="center"><img src="https://raw.githubusercontent.com/melonDS-emu/melonDS/master/res/icon/melon_128x128.png"></p>
-<h2 align="center"><b>melonDS</b></h2>
-<p align="center">
-<a href="http://melonds.kuribo64.net/" alt="melonDS website"><img src="https://img.shields.io/badge/website-melonds.kuribo64.net-%2331352e.svg"></a>
-<a href="http://melonds.kuribo64.net/downloads.php" alt="Release: 1.1"><img src="https://img.shields.io/badge/release-1.1-%235c913b.svg"></a>
-<a href="https://www.gnu.org/licenses/gpl-3.0" alt="License: GPLv3"><img src="https://img.shields.io/badge/License-GPL%20v3-%23ff554d.svg"></a>
-<a href="https://kiwiirc.com/client/irc.badnik.net/?nick=IRC-Source_?#melonds" alt="IRC channel: #melonds"><img src="https://img.shields.io/badge/IRC%20chat-%23melonds-%23dd2e44.svg"></a>
-<a href="https://discord.gg/pAMAtExcqV" alt="Discord"><img src="https://img.shields.io/badge/Discord-Kuribo64-7289da?logo=discord&logoColor=white"></a>
-<br>
-<a href="https://github.com/melonDS-emu/melonDS/actions/workflows/build-windows.yml?query=event%3Apush"><img src="https://github.com/melonDS-emu/melonDS/actions/workflows/build-windows.yml/badge.svg" /></a>
-<a href="https://github.com/melonDS-emu/melonDS/actions/workflows/build-ubuntu.yml?query=event%3Apush"><img src="https://github.com/melonDS-emu/melonDS/actions/workflows/build-ubuntu.yml/badge.svg" /></a>
-<a href="https://github.com/melonDS-emu/melonDS/actions/workflows/build-macos.yml?query=event%3Apush"><img src="https://github.com/melonDS-emu/melonDS/actions/workflows/build-macos.yml/badge.svg" /></a>
-<a href="https://github.com/melonDS-emu/melonDS/actions/workflows/build-bsd.yml?query=event%3Apush"><img src="https://github.com/melonDS-emu/melonDS/actions/workflows/build-bsd.yml/badge.svg" /></a>
-</p>
-DS emulator, sorta
+# melonDSX
 
-The goal is to do things right and fast, akin to blargSNES (but hopefully better). But also to, you know, have a fun challenge :)
-<hr>
+<p align="center"><img src="res/melonDSX.png" alt="melonDSX" width="160"></p>
 
-## How to use
-
-Firmware boot (not direct boot) requires a BIOS/firmware dump from an original DS or DS Lite.
-DS firmwares dumped from a DSi or 3DS aren't bootable and only contain configuration data, thus they are only suitable when booting games directly.
-
-### Possible firmware sizes
-
- * 128KB: DSi/3DS DS-mode firmware (reduced size due to lacking bootcode)
- * 256KB: regular DS firmware
- * 512KB: iQue DS firmware
-
-DS BIOS dumps from a DSi or 3DS can be used with no compatibility issues. DSi BIOS dumps (in DSi mode) are not compatible. Or maybe they are. I don't know.
-
-As for the rest, the interface should be pretty straightforward. If you have a question, don't hesitate to ask, though!
-
-## How to build
-See [BUILD.md](./BUILD.md) for build instructions.
-
-## TODO LIST
-
- * better DSi emulation
- * better OpenGL rendering
- * netplay
- * the impossible quest of pixel-perfect 3D graphics
- * support for rendering screens to separate windows
- * emulating some fancy addons
- * other non-core shit (debugger, graphics viewers, etc)
-
-### TODO LIST FOR LATER (low priority)
-
- * big-endian compatibility (Wii, etc)
- * LCD refresh time (used by some games for blending effects)
- * any feature you can eventually ask for that isn't outright stupid
+melonDSX is a Windows build of the melonDS Nintendo DS emulator (version 1.1) with extra features for local play, private rooms and handheld second-screen streaming.
 
 ## Credits
 
- * Martin for GBAtek, a good piece of documentation
- * Cydrak for the extra 3D GPU research
- * limittox for the icon
- * All of you comrades who have been testing melonDS, reporting issues, suggesting shit, etc
+melonDSX is a separate build derived from melonDS, created by Arisotura (StapleButter) and the melonDS developers and contributors. Their work is the foundation of this project, and their copyright notices, license and full commit history are kept. melonDSX is not an official melonDS release and is not affiliated with or supported by the melonDS project, so please do not ask them for help with it.
 
-## Licenses
+The Wii–DS Link, private-room and related work builds on a community fork of melonDS by ATEMVEGETA. Thank you to them as well.
 
-[![GNU GPLv3 Image](https://www.gnu.org/graphics/gplv3-127x51.png)](http://www.gnu.org/licenses/gpl-3.0.en.html)
+## Download
 
-melonDS is free software: you can redistribute it and/or modify
-it under the terms of the GNU General Public License as published by
-the Free Software Foundation, either version 3 of the License, or
-(at your option) any later version.
+Get the latest zip from [Releases](../../releases), extract the **entire** zip into a folder, and run `melonDSX.exe`. Keep the DLLs and the `plugins` folder beside it. Your settings are stored in the `portable` folder (`portable/melonDS.toml`, the same format as melonDS). To update, copy that file into the new folder.
 
-### External
-* Images used in the Input Config Dialog - see `src/frontend/qt_sdl/InputConfig/resources/LICENSE.md`
+## What's different from melonDS
+
+- **Double Shot:** stream the bottom screen to a Windows handheld, with touch, motion, rumble, microphone and DSi camera routing, controller mapping and audio on both the PC and the handheld. See [DOUBLE-SHOT.md](DOUBLE-SHOT.md).
+- **Private rooms:** System > Multiplayer > Private Room connects directly by IP address and a shared passphrase. Choose Wii–DS (with a matching Dolphin Wii–DS Link build), DS–DS for two players with separate game copies, or DS Download Play for single-card play. See [WII-DS.md](WII-DS.md).
+- Individual input mapping controls, with L2/R2 triggers available to hotkeys.
+- Saved fullscreen placement, bottom-screen rotation that keeps touch aligned, and opaque black fullscreen menus.
+- Direct launch of installed DSiWare titles.
+- Easy Piano and Guitar Grip accessory support, and a Slot-2 startup catalog ([SLOT2-STARTUP.md](SLOT2-STARTUP.md)).
+- Update check: **Help > Check for updates...** and a quiet check at startup. It only opens the release page and never installs anything. See [UPDATES.md](UPDATES.md).
+
+## Known limits
+
+- Windows x64 only.
+- Use one Double Shot emulator at a time, because hosts share the connection port.
+- Rumble and motion were confirmed on a handheld. DSi camera routing has offline test coverage, and physical camera testing is still open.
+- Camera-dependent games need a DSi configuration and a compatible capture device.
+
+## What you must provide
+
+No games, BIOS, firmware or saves are included. Firmware boot needs a dump from a DS or DS Lite. DS firmware from a DSi or 3DS only works for direct boot. Dump your own from hardware you own.
+
+## Building
+
+See [BUILD.md](BUILD.md) and [WII-DS-BUILD.md](WII-DS-BUILD.md). The Windows preset builds the Qt frontend as `melonDSX.exe`.
+
+## Issues
+
+Bug reports are welcome in this repository's Issues. Please say whether you used Double Shot, a private room or Wii–DS Link, and include your build version from Help > About.
+
+## License
+
+[GNU General Public License v3.0 or later](LICENSE), the same as melonDS. Third-party components keep their own licenses.

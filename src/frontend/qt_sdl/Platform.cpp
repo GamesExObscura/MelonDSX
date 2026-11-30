@@ -34,6 +34,7 @@
 
 #include "Platform.h"
 #include "Config.h"
+#include "WiiDSBridge.h"
 #include "EmuInstance.h"
 #include "main.h"
 #include "CameraManager.h"
@@ -58,6 +59,7 @@ namespace melonDS::Platform
 
 void SignalStop(StopReason reason, void* userdata)
 {
+    if (!userdata) return; // Download Play's hosted, cart-free DS has no frontend.
     EmuInstance* inst = (EmuInstance*)userdata;
     inst->emuStop(reason);
 }
@@ -415,6 +417,7 @@ u64 GetUSCount()
 
 void WriteNDSSave(const u8* savedata, u32 savelen, u32 writeoffset, u32 writelen, void* userdata)
 {
+    if (!userdata) return;
     EmuInstance* inst = (EmuInstance*)userdata;
     if (inst->ndsSave)
         inst->ndsSave->RequestFlush(savedata, savelen, writeoffset, writelen);
@@ -422,6 +425,7 @@ void WriteNDSSave(const u8* savedata, u32 savelen, u32 writeoffset, u32 writelen
 
 void WriteGBASave(const u8* savedata, u32 savelen, u32 writeoffset, u32 writelen, void* userdata)
 {
+    if (!userdata) return;
     EmuInstance* inst = (EmuInstance*)userdata;
     if (inst->gbaSave)
         inst->gbaSave->RequestFlush(savedata, savelen, writeoffset, writelen);
@@ -429,6 +433,7 @@ void WriteGBASave(const u8* savedata, u32 savelen, u32 writeoffset, u32 writelen
 
 void WriteFirmware(const Firmware& firmware, u32 writeoffset, u32 writelen, void* userdata)
 {
+    if (!userdata) return; // Keep the guest firmware private and in memory.
     EmuInstance* inst = (EmuInstance*)userdata;
     printf("saving firmware for instance %d\n", inst->getInstanceID());
     if (!inst->firmwareSave)
@@ -462,6 +467,7 @@ void WriteFirmware(const Firmware& firmware, u32 writeoffset, u32 writelen, void
 
 void WriteDateTime(int year, int month, int day, int hour, int minute, int second, void* userdata)
 {
+    if (!userdata) return;
     EmuInstance* inst = (EmuInstance*)userdata;
     QDateTime hosttime = QDateTime::currentDateTime();
     QDateTime time = QDateTime(QDate(year, month, day), QTime(hour, minute, second));
@@ -472,63 +478,120 @@ void WriteDateTime(int year, int month, int day, int hour, int minute, int secon
 }
 
 
+static bool AllowWiiDSRadio()
+{
+#ifdef _WIN32
+    return !MPInterface::IsPrivateLAN();
+#else
+    return true;
+#endif
+}
+
+static int RadioSlot(void* userdata)
+{
+    return userdata ? static_cast<EmuInstance*>(userdata)->getInstanceID() : 1;
+}
+
+static MPInterface& RadioTransport()
+{
+#ifdef _WIN32
+    return MPInterface::GetRadio();
+#else
+    return MPInterface::Get();
+#endif
+}
+
 void MP_Begin(void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    MPInterface::Get().Begin(inst);
+    if (AllowWiiDSRadio() && WiiDSBridge::IsEnabled(userdata) && !WiiDSBridge::IsAutomatic(userdata)) return;
+    RadioTransport().Begin(RadioSlot(userdata));
 }
 
 void MP_End(void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    MPInterface::Get().End(inst);
+    if (AllowWiiDSRadio())
+    {
+        if (WiiDSBridge::IsAutomatic(userdata))
+            WiiDSBridge::ResetRadio(userdata);
+        else if (WiiDSBridge::IsEnabled(userdata))
+        { WiiDSBridge::ResetRadio(userdata); return; }
+    }
+    RadioTransport().End(RadioSlot(userdata));
 }
 
 int MP_SendPacket(u8* data, int len, u64 timestamp, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().SendPacket(inst, data, len, timestamp);
+    if (AllowWiiDSRadio() && WiiDSBridge::SelectForTransmit(userdata, data, len))
+        return WiiDSBridge::Send(userdata, data, len);
+    return RadioTransport().SendPacket(RadioSlot(userdata), data, len, timestamp);
 }
 
 int MP_RecvPacket(u8* data, u64* timestamp, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().RecvPacket(inst, data, timestamp);
+    const bool allowWii = AllowWiiDSRadio();
+    if (allowWii && WiiDSBridge::IsEnabled(userdata)) return WiiDSBridge::Receive(userdata, data, timestamp, false);
+    const auto inst = RadioSlot(userdata);
+    if (allowWii && WiiDSBridge::IsAutomatic(userdata))
+    {
+        // Each emulation thread belongs to one instance. Alternate the first
+        // receiver so neither Wii discovery nor a busy DS parent can starve
+        // the other before the guest selects its actual parent.
+        static thread_local bool wiiFirst = false;
+        wiiFirst = !wiiFirst;
+        int received;
+        if (wiiFirst)
+        {
+            received = WiiDSBridge::Receive(userdata, data, timestamp, false);
+            if (received > 0) return received;
+            return MPInterface::Get().RecvPacket(inst, data, timestamp);
+        }
+        received = MPInterface::Get().RecvPacket(inst, data, timestamp);
+        if (received > 0) return received;
+        return WiiDSBridge::Receive(userdata, data, timestamp, false);
+    }
+    return RadioTransport().RecvPacket(inst, data, timestamp);
 }
 
 int MP_SendCmd(u8* data, int len, u64 timestamp, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().SendCmd(inst, data, len, timestamp);
+    if (AllowWiiDSRadio() && WiiDSBridge::IsEnabled(userdata)) return WiiDSBridge::Send(userdata, data, len);
+    return RadioTransport().SendCmd(RadioSlot(userdata), data, len, timestamp);
 }
 
 int MP_SendReply(u8* data, int len, u64 timestamp, u16 aid, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().SendReply(inst, data, len, timestamp, aid);
+    if (AllowWiiDSRadio() && WiiDSBridge::IsEnabled(userdata)) return WiiDSBridge::Send(userdata, data, len);
+    return RadioTransport().SendReply(RadioSlot(userdata), data, len, timestamp, aid);
 }
 
 int MP_SendAck(u8* data, int len, u64 timestamp, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().SendAck(inst, data, len, timestamp);
+    if (AllowWiiDSRadio() && WiiDSBridge::IsEnabled(userdata)) return WiiDSBridge::Send(userdata, data, len);
+    return RadioTransport().SendAck(RadioSlot(userdata), data, len, timestamp);
 }
 
 int MP_RecvHostPacket(u8* data, u64* timestamp, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().RecvHostPacket(inst, data, timestamp);
+    // The core clears its MP-client flags on -1. Otherwise a disconnected
+    // Wii client would enter LocalMP's timed wait on every radio timer tick.
+    if (AllowWiiDSRadio())
+    {
+        if (WiiDSBridge::ConsumeHostDisconnect(userdata)) return -1;
+        if (WiiDSBridge::IsEnabled(userdata)) return WiiDSBridge::Receive(userdata, data, timestamp, true);
+    }
+    return RadioTransport().RecvHostPacket(RadioSlot(userdata), data, timestamp);
 }
 
 u16 MP_RecvReplies(u8* data, u64 timestamp, u16 aidmask, void* userdata)
 {
-    int inst = ((EmuInstance*)userdata)->getInstanceID();
-    return MPInterface::Get().RecvReplies(inst, data, timestamp, aidmask);
+    if (AllowWiiDSRadio() && WiiDSBridge::IsEnabled(userdata)) return 0; // Wii is the radio parent.
+    return RadioTransport().RecvReplies(RadioSlot(userdata), data, timestamp, aidmask);
 }
 
 
 int Net_SendPacket(u8* data, int len, void* userdata)
 {
+    if (!userdata) return 0;
     int inst = ((EmuInstance*)userdata)->getInstanceID();
     net.SendPacket(data, len, inst);
     return 0;
@@ -536,6 +599,7 @@ int Net_SendPacket(u8* data, int len, void* userdata)
 
 int Net_RecvPacket(u8* data, void* userdata)
 {
+    if (!userdata) return 0;
     int inst = ((EmuInstance*)userdata)->getInstanceID();
     return net.RecvPacket(data, inst);
 }
@@ -543,16 +607,19 @@ int Net_RecvPacket(u8* data, void* userdata)
 
 void Mic_Start(void* userdata)
 {
+    if (!userdata) return;
     return ((EmuInstance*)userdata)->micStart();
 }
 
 void Mic_Stop(void* userdata)
 {
+    if (!userdata) return;
     return ((EmuInstance*)userdata)->micStop();
 }
 
 int Mic_ReadInput(s16* data, int maxlength, void* userdata)
 {
+    if (!userdata) return 0;
     return ((EmuInstance*)userdata)->micReadInput(data, maxlength);
 }
 
@@ -581,21 +648,30 @@ static const int hotkeyMap[] = {
 
 bool Addon_KeyDown(KeyType type, void* userdata)
 {
-    return ((EmuInstance*)userdata)->inputHotkeyDown(hotkeyMap[type]);
+    if (!userdata) return false;
+    return static_cast<EmuInstance*>(userdata)->inputHotkeyDown(hotkeyMap[type]);
+}
+
+u16 Addon_PianoKeys(void* userdata)
+{
+    return userdata ? static_cast<EmuInstance*>(userdata)->getPianoKeys() : 0;
 }
 
 void Addon_RumbleStart(u32 len, void* userdata)
 {
+    if (!userdata) return;
     ((EmuInstance*)userdata)->inputRumbleStart(len);
 }
 
 void Addon_RumbleStop(void* userdata)
 {
+    if (!userdata) return;
     ((EmuInstance*)userdata)->inputRumbleStop();
 }
 
 float Addon_MotionQuery(MotionQueryType type, void* userdata)
 {
+    if (!userdata) return 0;
     return ((EmuInstance*)userdata)->inputMotionQuery(type);
 }
 

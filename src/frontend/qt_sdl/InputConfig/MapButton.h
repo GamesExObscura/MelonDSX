@@ -49,6 +49,13 @@ public:
     {
     }
 
+    void clearMapping()
+    {
+        *mapping = -1;
+        setChecked(false);
+        onClick();
+    }
+
 protected:
     void keyPressEvent(QKeyEvent* event) override
     {
@@ -67,7 +74,7 @@ protected:
         if (!mod)
         {
             if (key == Qt::Key_Escape) { click(); return; }
-            if (key == Qt::Key_Backspace) { *mapping = -1; click(); return; }
+            if (key == Qt::Key_Backspace) { clearMapping(); return; }
         }
 
         if (isHotkey)
@@ -180,6 +187,13 @@ public:
     {
     }
 
+    void clearMapping()
+    {
+        *mapping = -1;
+        setChecked(false);
+        onClick();
+    }
+
 protected:
     void showEvent(QShowEvent* event) override
     {
@@ -205,7 +219,7 @@ protected:
         if (!mod)
         {
             if (key == Qt::Key_Escape) { click(); return; }
-            if (key == Qt::Key_Backspace) { *mapping = -1; click(); return; }
+            if (key == Qt::Key_Backspace) { clearMapping(); return; }
         }
     }
 

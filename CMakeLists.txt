@@ -22,7 +22,7 @@ project(melonDS
     HOMEPAGE_URL "https://github.com/GamesExObscura/MelondsX"
     LANGUAGES C CXX)
 
-set(MELONDSX_VERSION "1.2.0" CACHE STRING "melonDSX release version for GitHub update checks (major.minor.patch)")
+set(MELONDSX_VERSION "1.2.1" CACHE STRING "melonDSX release version for GitHub update checks (major.minor.patch)")
 if (NOT MELONDSX_VERSION MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+$")
     message(FATAL_ERROR "MELONDSX_VERSION must be a numeric major.minor.patch version, without a leading v.")
 endif()

@@ -391,8 +391,10 @@ void EmuInstance::setupMicInputData()
 
 int EmuInstance::micReadInput(s16* data, int maxlength)
 {
-    if (DoubleShot::Owns(this) && DoubleShot::Microphone(data, maxlength))
-        return maxlength;
+    if (DoubleShot::Owns(this)) {
+        const int remote = DoubleShot::Microphone(data, maxlength);
+        if (remote >= 0) return remote;
+    }
     int type = micInputType;
     if ((type == micInputType_External) && (micExtBufferCount == 0))
         return 0;

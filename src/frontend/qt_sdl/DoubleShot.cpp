@@ -2,6 +2,9 @@
 #include "DoubleShot.h"
 #include "DoubleShotLayout.h"
 #include "DoubleShotAudio.h"
+#include "DoubleShotMicrophone.h"
+#include "PrivateGamePadHost.h"
+#include "GamePadDeviceChoiceQt.h"
 #include "EmuInstance.h"
 #include "EmuThread.h"
 #include "Screen.h"
@@ -42,6 +45,7 @@ namespace {
 using Clock=std::chrono::steady_clock;
 std::atomic_bool linked{},active{};
 std::atomic_int screen_rotation{};
+std::atomic_bool physical_fill{};
 std::atomic_uint64_t rumble_until{};
 EmuInstance* owner{};
 SDL_JoystickID joystick_id=-1;
@@ -54,6 +58,8 @@ wire::Bytes latest_input;
 Clock::time_point input_time{},video_due{};
 std::shared_ptr<std::array<uint32_t,320*240>> picture;
 AudioQueue audio;
+MicrophoneStream microphone;
+std::mutex microphone_mutex;
 std::atomic_uint64_t received_inputs{},sent_frames{},sent_audio{};
 
 QString Code(QSettings& settings) {
@@ -81,14 +87,15 @@ QString Code(QSettings& settings) {
 std::string Address() {
     const auto test=qEnvironmentVariable("DOUBLE_SHOT_BIND");
     if(!test.isEmpty())return test.toStdString();
+    if(doubleshot::desktop::Enabled(2))return doubleshot::desktop::Addresses[2];
     const auto privateAddress=[](quint32 ip){return (ip>>24)==10||(ip>>20)==0xac1||(ip>>16)==0xc0a8;};
     // UDP connect selects the default-route address without sending a datagram.
     QUdpSocket route;route.connectToHost(QHostAddress("192.0.2.1"),9);
     if(route.waitForConnected(50)&&privateAddress(route.localAddress().toIPv4Address()))
         return route.localAddress().toString().toStdString();
-    for(const auto& interface:QNetworkInterface::allInterfaces()) {
-        if(!(interface.flags()&QNetworkInterface::IsUp)||(interface.flags()&QNetworkInterface::IsLoopBack))continue;
-        for(const auto& entry:interface.addressEntries()){
+    for(const auto& adapter:QNetworkInterface::allInterfaces()) {
+        if(!(adapter.flags()&QNetworkInterface::IsUp)||(adapter.flags()&QNetworkInterface::IsLoopBack))continue;
+        for(const auto& entry:adapter.addressEntries()){
             const auto ip=entry.ip().toIPv4Address();
             if(privateAddress(ip))return entry.ip().toString().toStdString();
         }
@@ -100,6 +107,7 @@ void Clear(){
     linked=false;rumble_until=0;
     {std::lock_guard lock(mutex);latest_input.clear();input_time={};picture.reset();}
     audio.Clear();
+    {std::lock_guard lock(microphone_mutex);microphone.Reset();}
     gamepad::link_mic::HostBuffer.Clear();gamepad::link_camera::HostInbox.Clear();
 }
 // SDL schedules the matching stop callback using the game's requested duration.
@@ -119,13 +127,18 @@ void AttachController(){
     SDL_JoystickSetVirtualAxis(virtual_pad,4,-32768);
     SDL_JoystickSetVirtualAxis(virtual_pad,5,-32768);
 }
-void Start(QSettings& settings) {
+void Start(QSettings& settings,bool show_pairing=false) {
+    physical_fill=doubleshot::desktop::Enabled(2);
     if(worker.joinable())return;
     const auto bind=Address();
     const auto test=qEnvironmentVariable("DOUBLE_SHOT_LOOPBACK_CODE");
     const auto key=wire::ParseKey((test.isEmpty()?Code(settings):test).toStdString());
     auto host=std::make_unique<wire::Host>(bind,key);
     qInfo("Double Shot melonDSX listening on %s:%u",bind.c_str(),wire::Port);
+    if(test.isEmpty()&&doubleshot::desktop::Enabled(2)){
+        doubleshot::desktop::RegisterApplication(2);doubleshot::desktop::Publish(2,Code(settings).toStdString());
+        if(!doubleshot::desktop::OpenReceiver(show_pairing))throw std::runtime_error("DoubleShot GamePad Edition was not found. Place its release folder beside the emulator folder, or run its firmware installer once.");
+    }
     worker=std::jthread([host=std::move(host)](std::stop_token stop){
         COMPRESSOR_HANDLE compressor{};CreateCompressor(COMPRESS_ALGORITHM_XPRESS,nullptr,&compressor);
         bool previous_active=false;
@@ -183,6 +196,9 @@ void Start(QSettings& settings) {
             if(file.open(QIODevice::WriteOnly))file.write(QString("source=%1\nplayback=%2\ngenerated=%3\nremoved=%4\ndropped=%5\nretimed=%6\npeak=%7\nnetwork_dropped=%8\n")
                 .arg(stats.source).arg(stats.playback).arg(stats.generated).arg(stats.removed).arg(stats.dropped).arg(stats.retimed).arg(stats.peak).arg(host->DroppedAudio()).toUtf8());
         }
+        {std::lock_guard lock(microphone_mutex);const auto mic=microphone.GetStats();
+            qInfo("Double Shot mic: network_packets=%llu network_peak=%u input_samples=%llu guest_samples=%llu nonzero_samples=%llu guest_peak=%u waits=%llu stale_silence=%llu",
+                  static_cast<unsigned long long>(host->MicPackets()),host->MicPeak(),static_cast<unsigned long long>(mic.input),static_cast<unsigned long long>(mic.output),static_cast<unsigned long long>(mic.nonzero),mic.peak,static_cast<unsigned long long>(mic.waits),static_cast<unsigned long long>(mic.expired));}
         Clear();
     });
 }
@@ -220,7 +236,7 @@ void Pump(){
     SDL_JoystickSetVirtualAxis(virtual_pad,5,(buttons&0x40)?32767:-32768);
     if(owner&&owner->getNDS()){
         if(!report.empty()&&(report[37]&0x40)){
-            const auto point=BottomScreenLayout(screen_rotation.load()).Touch(U16(report,36)&0xfff,U16(report,38)&0xfff);
+            const auto point=BottomScreenLayout(screen_rotation.load(),physical_fill.load()).Touch(U16(report,36)&0xfff,U16(report,38)&0xfff);
             if(point)owner->touchScreen((*point)[0],(*point)[1]);else owner->releaseScreen();
         }else owner->releaseScreen();
     }
@@ -230,20 +246,17 @@ void Video(const uint32_t* pixels,int width,int height,int stride,bool rgba){
     if(!pixels||width<=0||height<=0||!VideoDue())return;
     video_due=Clock::now()+std::chrono::milliseconds(33);
     auto frame=std::make_shared<std::array<uint32_t,320*240>>();
-    BottomScreenLayout(screen_rotation.load()).Render(pixels,width,height,stride,rgba,*frame);
+    BottomScreenLayout(screen_rotation.load(),physical_fill.load()).Render(pixels,width,height,stride,rgba,*frame);
     std::lock_guard lock(mutex);picture=std::move(frame);
 }
 void Audio(const int16_t* data,int frames,int rate,int playbackFrames){
     if(!linked)return;
     audio.Push(data,frames,rate,playbackFrames);
 }
-bool Microphone(int16_t* data,int samples){
-    if(!linked||samples<=0)return false;
-    // melonDS's frontend microphone rate is 47743 Hz; the link supplies 32000 Hz.
-    std::vector<int16_t> source((uint64_t(samples)*32000+47742)/47743);
-    gamepad::link_mic::HostBuffer.Read(source);
-    for(int i=0;i<samples;++i)data[i]=source[std::min<size_t>(uint64_t(i)*32000/47743,source.size()-1)];
-    return true;
+int Microphone(int16_t* data,int samples){
+    std::lock_guard lock(microphone_mutex);
+    if(!linked||!data||samples<=0){microphone.Reset();return -1;}
+    return microphone.Read(gamepad::link_mic::HostBuffer,std::span(data,std::size_t(samples)));
 }
 float Motion(int type){
     std::lock_guard lock(mutex);
@@ -284,13 +297,32 @@ void Install(QMenu& menu,QWidget& window,EmuInstance& instance){
             for(auto* panel:window.findChildren<ScreenPanel*>())QMetaObject::invokeMethod(panel,"onScreenLayoutChanged",Qt::QueuedConnection);
         }
     });timer->start(5);
-    auto* setup=menu.addAction("Set up Double Shot...");
-    QObject::connect(setup,&QAction::triggered,&window,[settings,&window]{
-        try{Start(*settings);settings->setValue("DoubleShot/Enabled",true);
-            QMessageBox::information(&window,"Double Shot",QString("Select melonDSX in Double Shot.\nPC address: %1\nCode: %2\n\nD-pad directions are the default. Controls can be remapped in Config > Input and hotkeys.").arg(QString::fromStdString(Address()),Code(*settings)));}
+    auto* double_shot=menu.addMenu("Double Shot");double_shot->setObjectName("DoubleShotMenu");
+    auto* setup=double_shot->addAction("Set up/Pair...");setup->setObjectName("DoubleShotSetup");
+    const auto pair_gamepad=[settings,&window]{
+        try{
+            if(!doubleshot::desktop::Enabled(2)||!worker.joinable()){
+                worker.request_stop();if(worker.joinable())worker.join();worker=std::jthread{};Clear();
+                doubleshot::desktop::Withdraw(2);doubleshot::desktop::SetMode(2,true);
+                Start(*settings,true);settings->setValue("DoubleShot/Enabled",true);
+            }else if(!doubleshot::desktop::OpenReceiver(true)){
+                throw std::runtime_error("DoubleShot GamePad Edition was not found. Place its release folder beside the emulator folder, or run its firmware installer once.");
+            }
+        }catch(const std::exception& e){QMessageBox::warning(&window,"Double Shot",e.what());}
+    };
+    QObject::connect(setup,&QAction::triggered,&window,[settings,&window,pair_gamepad]{
+        const int mode=doubleshot::desktop::ChooseDevice(&window,doubleshot::desktop::Enabled(2));
+        if(mode<0)return;
+        if(mode==1){pair_gamepad();return;}
+        try{
+            worker.request_stop();if(worker.joinable())worker.join();worker=std::jthread{};Clear();
+            doubleshot::desktop::Withdraw(2);const bool gamepad=mode==1;
+            doubleshot::desktop::SetMode(2,gamepad);Start(*settings);settings->setValue("DoubleShot/Enabled",true);
+            QMessageBox::information(&window,"Double Shot",QString("Host IP: %1\nCode: %2").arg(QString::fromStdString(Address()),Code(*settings)));}
         catch(const std::exception& e){QMessageBox::warning(&window,"Double Shot",e.what());}
     });
     QObject::connect(QCoreApplication::instance(),&QCoreApplication::aboutToQuit,&window,[]{
+        doubleshot::desktop::UnregisterApplication(2);
         worker.request_stop();if(worker.joinable())worker.join();
         qInfo("Double Shot stats: input=%llu video=%llu audio=%llu",static_cast<unsigned long long>(received_inputs.load()),static_cast<unsigned long long>(sent_frames.load()),static_cast<unsigned long long>(sent_audio.load()));
         const auto stats=audio.GetStats();
@@ -302,13 +334,56 @@ void Install(QMenu& menu,QWidget& window,EmuInstance& instance){
     QObject::connect(&window,&QObject::destroyed,[]{worker.request_stop();if(worker.joinable())worker.join();Clear();owner=nullptr;home_action={};});
     bool exit_ok=false;const auto exit_ms=qEnvironmentVariableIntValue("DOUBLE_SHOT_TEST_EXIT_MS",&exit_ok);
     if(exit_ok&&exit_ms>=1000&&exit_ms<=180000)QTimer::singleShot(exit_ms,QCoreApplication::instance(),&QCoreApplication::quit);
-    if(settings->value("DoubleShot/Enabled",false).toBool()||qEnvironmentVariableIsSet("DOUBLE_SHOT_LOOPBACK_CODE")){
+    if(settings->value("DoubleShot/Enabled",false).toBool()||doubleshot::desktop::Enabled(2)||qEnvironmentVariableIsSet("DOUBLE_SHOT_LOOPBACK_CODE")){
         try{Start(*settings);}catch(const std::exception& e){qWarning("Double Shot startup: %s",e.what());}
     }
 }
+bool VerifyMicrophone(){
+    using namespace gamepad::link_mic;
+    HostBuffer.Clear();linked=true;
+    std::array<int16_t,2050> output{};output.fill(1234);
+    if(Microphone(output.data()+1,1536)!=0||!HostBuffer.Requested())return false;
+    std::array<uint8_t,Bytes> packet{};
+    for(unsigned i=0;i<Samples;++i){const auto word=uint16_t(i%16<8?8192:-8192);packet[2*i]=word;packet[2*i+1]=word>>8;}
+    unsigned total=0;
+    for(unsigned burst=0;burst<12;++burst){
+        HostBuffer.Push(packet);HostBuffer.Push(packet);
+        const int n=Microphone(output.data()+1,burst%2?2048:1536);
+        if(n<=0||n>=1536||output.front()!=1234||output.back()!=1234)return false;
+        for(int i=1;i<=n;++i)if(std::abs(int(output[i]))!=8192)return false;
+        total+=n;
+        if(Microphone(output.data()+1,1536)!=0)return false;
+    }
+    if(total!=uint64_t(12*Samples*2)*47743/SampleRate)return false;
+    linked=false;if(Microphone(output.data()+1,1536)!=-1)return false;
+    Clear();
+    qInfo("PASS native DS microphone: game-sized1536/2048 requests, actual partial sample counts, signed nonzero PCM, continuous32000-to47743 phase, no premature silence, bootstrap demand and disconnected local fallback. Synthetic PCM only.");
+    return true;
+}
+bool VerifyMicrophoneWire(const char* report){
+    try{
+        const auto key=wire::ParseKey("AF4EB1C928D7459810ADB57EE6DCA112");
+        wire::Host host("127.0.0.1",key);const auto started=wire::Now();uint64_t due=0,readDue=0;bool announced=false;
+        wire::Bytes picture(wire::BottomBytes+1);std::fill(picture.begin()+1,picture.end(),96);
+        wire::Bytes sound(wire::PcmBytes+1);
+        while(wire::Now()-started<8'000'000){
+            host.Poll(true);linked=host.Ready();
+            if(linked&&!announced){const uint8_t mode=2,state=1;host.Publish(wire::Type::HostMode,{&mode,1});host.Publish(wire::Type::StreamState,{&state,1});announced=true;}
+            const auto now=wire::Now();
+            if(linked&&now>=due){host.Publish(wire::Type::BottomScreen,picture);host.Publish(wire::Type::Audio,sound);due=now+33'000;}
+            if(linked&&now>=readDue){std::array<int16_t,1536> data{};Microphone(data.data(),data.size());readDue=now+30'000;}
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const auto stats=microphone.GetStats();const bool passed=host.MicPackets()>100&&host.MicPeak()==8192&&stats.nonzero>1000&&stats.peak==8192;
+        QFile file(QString::fromUtf8(report));if(!file.open(QIODevice::WriteOnly))return false;
+        file.write(QString("{\n\"Passed\":%1,\n\"NativeMelonDSX\":true,\n\"NetworkPackets\":%2,\n\"NetworkPeak\":%3,\n\"GuestSamples\":%4,\n\"GuestNonzeroSamples\":%5,\n\"GuestPeak\":%6,\n\"SyntheticSignal\":true,\n\"PhysicalMicrophonePassed\":false\n}\n")
+                       .arg(passed?"true":"false").arg(host.MicPackets()).arg(host.MicPeak()).arg(stats.output).arg(stats.nonzero).arg(stats.peak).toUtf8());
+        Clear();return passed;
+    }catch(const std::exception& e){qWarning("Native microphone wire check: %s",e.what());Clear();return false;}
+}
 bool Verify(){
     if(SDL_Init(SDL_INIT_GAMECONTROLLER)<0)return false;AttachController();
-    linked=true;std::array<int16_t,256> microphone{};if(!Microphone(microphone.data(),microphone.size()))return false;
+    linked=true;std::array<int16_t,256> microphone{};if(Microphone(microphone.data(),microphone.size())!=0)return false;
     int index=-1;
     for(int i=0;i<SDL_NumJoysticks();++i)if(SDL_JoystickGetDeviceInstanceID(i)==joystick_id)index=i;
     auto* controller=SDL_GameControllerOpen(index);
@@ -397,7 +472,22 @@ bool Verify(){
             if(!image.save(path+QString("-%1.png").arg(rotation*90)))return false;
         }
     }
-    SetScreenRotation(0);
+    physical_fill=true;
+    for(int rotation=0;rotation<4;++rotation){
+        SetScreenRotation(rotation);video_due={};Video(chart.data(),256,192,256);
+        std::shared_ptr<std::array<uint32_t,320*240>> frame;
+        {std::lock_guard lock(mutex);frame=picture;}
+        if(!frame)return false;
+        const BottomScreenLayout layout(rotation,true);
+        for(int corner=0;corner<4;++corner){
+            const int x=(corner&1)?319:0,y=(corner&2)?239:0;
+            if((*frame)[y*320+x]!=colors[corners[rotation][corner]])return false;
+            const auto touch=layout.Touch(92+(x*3883+160)/320,3841-(y*3440+120)/240);
+            if(!touch||chart[(*touch)[1]*256+(*touch)[0]]!=colors[corners[rotation][corner]])return false;
+        }
+    }
+    physical_fill=false;SetScreenRotation(0);
+    qInfo("PASS: physical GamePad complete rotated DS bottom image fills all four corners, with matching inverse touch at0/90/180/270; Handheld portrait bars retained");
     qInfo("PASS: actual bottom-video path at 0/90/180/270, desktop transform parity, rotated touch and portrait bar rejection");
     gamepad::link_camera::Frame frame{};std::fill(frame.begin(),frame.begin()+320*240,80);std::fill(frame.begin()+320*240,frame.end(),128);
     for(unsigned i=0;i<gamepad::link_camera::Chunks;++i){wire::Bytes p(gamepad::link_camera::Payload(i)+1);p[0]=i;std::copy_n(frame.data()+i*8192,p.size()-1,p.data()+1);if(!gamepad::link_camera::HostInbox.Push(p,wire::Now()))return false;}

@@ -332,6 +332,10 @@ int main(int argc, char** argv)
     MelonApplication melon(appArgc, appArgv.data());
     if (qEnvironmentVariableIsSet("DOUBLE_SHOT_OFFLINE_CHECK"))
         return DoubleShot::Verify() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_MIC_CHECK"))
+        return DoubleShot::VerifyMicrophone() ? 0 : 1;
+    if (qEnvironmentVariableIsSet("DOUBLE_SHOT_MIC_WIRE_CHECK"))
+        return DoubleShot::VerifyMicrophoneWire(qgetenv("DOUBLE_SHOT_MIC_WIRE_CHECK").constData()) ? 0 : 1;
     QCoreApplication::setApplicationVersion(QStringLiteral(MELONDSX_VERSION));
     pathInit();
 

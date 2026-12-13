@@ -6,6 +6,7 @@
 #include <bcrypt.h>
 #include "AllyLan.h"
 #include "LinkAmiibo.h"
+#include "LinkIr.h"
 #include "LinkDimensionsLights.h"
 #include "LinkCamera.h"
 #include "LinkMic.h"
@@ -29,6 +30,10 @@ bool SizeOK(Type t,std::size_t n) {
     case Type::Ping: case Type::Pong: return n==8;
     case Type::Microphone: return n==0 || n==link_mic::Bytes;
     case Type::VideoRefresh: return n==0;
+    case Type::IrLease: return n==1;
+    case Type::IrState: return n==2;
+    case Type::IrRequest: return n>=7&&n<=526;
+    case Type::IrReply: return n>=8&&n<=528;
     case Type::Amiibo:
 #ifdef CEMUX_ALLY_AMIIBO
         return link_amiibo::TagSize(n);
@@ -50,7 +55,7 @@ bool SizeOK(Type t,std::size_t n) {
     case Type::CameraOffer: case Type::CameraWant: return n==1;
     case Type::CameraFrame: return n==1+link_camera::Chunk || n==1+link_camera::Payload(link_camera::Chunks-1);
     case Type::HostMode: return n==1;
-    case Type::StreamState: return n==1;
+    case Type::StreamState: case Type::MicWant: return n==1;
     case Type::BottomScreen: return n>1 && n<=1+BottomBytes;
     case Type::FigureWriteCaps: return n==1;
     case Type::FigureMove: return n==18+link_amiibo::MacBytes;
@@ -68,7 +73,7 @@ bool SizeOK(Type t,std::size_t n) {
 }
 bool LocalIPv4(std::uint32_t n) {
     n=ntohl(n);
-    return n==0x7f000001u || (n>>24)==10 || (n>>20)==0xac1 || (n>>16)==0xc0a8;
+    return (n>=0x7f000001u&&n<=0x7f000003u) || (n>>24)==10 || (n>>20)==0xac1 || (n>>16)==0xc0a8;
 }
 sockaddr_in Address(const std::string& ip) {
     sockaddr_in a{}; a.sin_family=AF_INET; a.sin_port=htons(Port);
@@ -275,6 +280,9 @@ Host::Host(const std::string& ip,Key key,std::uint8_t writable_families,std::uin
 }
 Host::~Host() { Drop(); closesocket(listen_); }
 void Host::Drop() {
+    ir_supported_=false;ir_lease_due_=0;link_ir::HostMailbox.Disconnect();
+    capture_demand_supported_=false;microphone_wanted_=-1;
+    microphone_demand_due_=camera_demand_due_=0;
     peer_.Close(); authenticated_=false; input_.clear(); test_pong_due_=0; refresh_video_=false;
     write_caps_sent_=false; last_mount_id_=0; last_move_id_=0;
     portal_watch_=false; portal_colors_due_=0; portal_colors_={};
@@ -326,6 +334,18 @@ void Host::Poll(bool allow_accept) {
             return true;
         }
         if (type==Type::VideoRefresh) { refresh_video_=true; ++refresh_requests_; return true; }
+        if(type==Type::IrState){
+            if(data[0]>1||(data[1]&~0x13u)||(!ir_supported_&&data[0]))return false;
+            link_ir::HostMailbox.StatusReport(ir_supported_&&data[0],data[1]&3,(data[1]&0x10)!=0,Now());return true;
+        }
+        if(type==Type::IrReply){
+            if(!ir_supported_)return false;
+            const auto id=std::uint32_t(data[0])|(std::uint32_t(data[1])<<8)|(std::uint32_t(data[2])<<16)|(std::uint32_t(data[3])<<24);
+            const auto error=unsigned(data[4])|(unsigned(data[5])<<8),n=unsigned(data[6])|(unsigned(data[7])<<8);
+            if(!id||n+8!=data.size()||n>520)return false;
+            link_ir::HostMailbox.Complete(id,error,data.subspan(8));return true;
+        }
+
 #ifdef CEMUX_ALLY_CAMERA
         if (type==Type::CameraOffer) {
             if (data[0]>1) return false;
@@ -405,16 +425,41 @@ void Host::Poll(bool allow_accept) {
             input_gaps_120_+=gap>=120000;
 #endif
         }
+        // Opt-in bit: accepted handheld receivers never request new messages.
+        const bool ir=data[116]=='D'&&data[117]=='S'&&data[118]==1&&(data[119]&16);
+        if(!ir&&ir_supported_)link_ir::HostMailbox.Disconnect();
+        ir_supported_=ir;
+        capture_demand_supported_=data[116]=='D'&&data[117]=='S'&&data[118]==1&&(data[119]&4);
         input_.assign(data.begin(),data.end()); last_input_=now; return true;
     })) { if (authenticated_) { if (peer_.SendStalled()) ++send_stalls_; else ++peer_closes_; } Drop(); return; }
     const auto now=Now();
+    if(authenticated_&&ir_supported_){
+        // This is also the host opt-in reply. A new receiver never sends IR
+        // messages to older hosts which do not recognize the capability bit.
+        if(now>=ir_lease_due_){const std::uint8_t lease=link_ir::HostMailbox.Lease(now);
+            if(!peer_.Queue(Type::IrLease,{&lease,1})){Drop();return;}ir_lease_due_=now+200'000;}
+        link_ir::Request request;
+        if(link_ir::HostMailbox.TakeRequest(request,now)){
+            Bytes body(6+request.bytes);for(unsigned i=0;i<4;++i)body[i]=std::uint8_t(request.id>>(8*i));body[4]=std::uint8_t(request.bytes);body[5]=std::uint8_t(request.bytes>>8);
+            std::copy_n(request.data.begin(),request.bytes,body.begin()+6);
+            if(!peer_.Queue(Type::IrRequest,body)){Drop();return;}
+        }
+    }
 #ifdef CEMUX_ALLY_CAMERA
+    if(authenticated_&&capture_demand_supported_){
+        const bool want=link_mic::HostBuffer.Requested();
+        if(microphone_wanted_!=int(want)||now>=microphone_demand_due_){
+            const std::uint8_t value=want;
+            if(!peer_.Queue(Type::MicWant,{&value,1})){Drop();return;}
+            microphone_wanted_=int(want);microphone_demand_due_=now+200'000;
+        }
+    }
     if (authenticated_ && camera_offered_) {
         const bool want=camera_test_ || link_camera::GuestReaders.load()>0;
-        if (want!=camera_wanted_) {
+        if (want!=camera_wanted_||(capture_demand_supported_&&now>=camera_demand_due_)) {
             const std::uint8_t value=want;
             if (!peer_.Queue(Type::CameraWant,{&value,1})) { Drop(); return; }
-            camera_wanted_=want;
+            camera_wanted_=want;camera_demand_due_=now+200'000;
             if (!want) link_camera::HostInbox.Clear();
         }
     }

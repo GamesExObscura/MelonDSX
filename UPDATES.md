@@ -27,7 +27,7 @@ users to check it. Before publication, GitHub returns 404; this is handled as
 no public release, not as evidence that the installed build is up to date.
 Commits and source uploads alone do not constitute an application release.
 
-melonDSX's current release version is **1.1.0**. It is independent of the
+melonDSX's current release version is **1.2.0**. It is independent of the
 upstream melonDS **1.1** engine version, which remains credited in About.
 The window title, About, Windows file metadata and update checker use the
 fork release version.
@@ -35,14 +35,14 @@ fork release version.
 For this release:
 
 1. Publish the repository at the address above.
-2. Publish a stable GitHub Release tagged **v1.1.0** and attach
+2. Publish a stable GitHub Release tagged **v1.2.0** and attach
    `melonDSX-Windows-x64.zip`.
 3. For the next release, change `MELONDSX_VERSION` in the root CMake file
-   to **1.1.1**, rebuild and package it, then publish **v1.1.1** as the latest
-   stable release with the new ZIP. Users running 1.1.0 will be notified.
+   to **1.2.1**, rebuild and package it, then publish **v1.2.1** as the latest
+   stable release with the new ZIP. Users running 1.2.0 will be notified.
 
 The build version can also be supplied with
-`cmake -S . -B build -DMELONDSX_VERSION=1.1.0`. Update the source default for
+`cmake -S . -B build -DMELONDSX_VERSION=1.2.0`. Update the source default for
 published releases so source builds report the same version. GitHub tags
 must be numeric versions such as `v1.0.1` or `1.0.1`; comparison is numeric,
 so 1.10.0 sorts after 1.9.0. Drafts, prereleases, invalid versions and older

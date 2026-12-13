@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0-only
+﻿// SPDX-License-Identifier: GPL-2.0-only
 #pragma once
 #include <algorithm>
 #include <array>
@@ -29,6 +29,9 @@ public:
         expires_=now+std::chrono::milliseconds(120);
     }
     bool Read(std::span<std::int16_t> out,Clock::time_point now=Clock::now()) {
+        // The guest reads this path only while its microphone service samples.
+        // Request data even before the first remote samples arrive.
+        requested_until_.store(Tick(now)+350'000,std::memory_order_relaxed);
         std::scoped_lock lock(mutex_);
         if (now>=expires_) { read_=size_=0; primed_=false; return false; }
         if (size_<out.size()) primed_=false;
@@ -39,11 +42,32 @@ public:
         std::fill(out.begin()+count,out.end(),std::int16_t{});
         return true;
     }
+    bool Requested(Clock::time_point now=Clock::now())const {
+        const auto until=requested_until_.load(std::memory_order_relaxed);
+        return until&&Tick(now)<until&&Tick(now)>=until-350'000;
+    }
+    // DS core requests large, variable blocks. Report only real available
+    // samples so its input ring does not prefetch silence over future audio.
+    std::size_t ReadAvailable(std::span<std::int16_t> out,Clock::time_point now=Clock::now()) {
+        requested_until_.store(Tick(now)+350'000,std::memory_order_relaxed);
+        std::scoped_lock lock(mutex_);
+        if(now>=expires_){read_=size_=0;primed_=false;return 0;}
+        if(!primed_&&size_>=Samples*2)primed_=true;
+        if(!primed_)return 0;
+        const auto count=std::min(size_,out.size());
+        for(std::size_t i=0;i<count;++i)out[i]=samples_[(read_+i)%samples_.size()];
+        read_=(read_+count)%samples_.size();size_-=count;
+        return count;
+    }
     void Clear() {
         std::scoped_lock lock(mutex_);
         read_=size_=0; primed_=false; expires_={};
     }
 private:
+    static std::int64_t Tick(Clock::time_point now){
+        return std::chrono::duration_cast<std::chrono::microseconds>(now.time_since_epoch()).count();
+    }
+    std::atomic_int64_t requested_until_{};
     std::mutex mutex_;
     std::array<std::int16_t,Samples*4> samples_{};
     std::size_t read_{},size_{};

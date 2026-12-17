@@ -34,6 +34,7 @@
 #include "Platform.h"
 
 #include "InputConfigDialog.h"
+#include "../DoubleShot.h"
 #include "ui_InputConfigDialog.h"
 #include "MapButton.h"
 
@@ -277,7 +278,10 @@ void InputConfigDialog::on_InputConfigDialog_accepted()
         i++;
     }
 
-    instcfg.SetInt("JoystickID", joystickID);
+    // The stream controller has a temporary SDL slot. Never persist that
+    // slot as the user's physical controller, even if the dialog is saved.
+    if (!DoubleShot::IsRemoteIndex(joystickID))
+        instcfg.SetInt("JoystickID", joystickID);
     instcfg.SetBool("Input.UseStandardGamepad", ui->chkUseStandardGamepad->isChecked());
     Config::Save();
 

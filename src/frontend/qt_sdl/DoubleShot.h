@@ -14,6 +14,7 @@ void Pump();
 void SetScreenRotation(int);
 bool SelectController(EmuInstance*,SDL_Joystick*,int& index);
 bool IsController(SDL_Joystick*);
+bool IsRemoteIndex(int index);
 void Video(const uint32_t*,int width,int height,int stride,bool rgba=false);
 bool VideoDue();
 void Audio(const int16_t*,int frames,int rate,int playbackFrames=0);
@@ -33,6 +34,7 @@ inline void Pump() {}
 inline void SetScreenRotation(int) {}
 inline bool SelectController(EmuInstance*, SDL_Joystick*, int&) { return false; }
 inline bool IsController(SDL_Joystick*) { return false; }
+inline bool IsRemoteIndex(int) { return false; }
 inline void Video(const uint32_t*, int, int, int, bool=false) {}
 inline bool VideoDue() { return false; }
 inline void Audio(const int16_t*, int, int, int=0) {}

@@ -114,6 +114,7 @@ public:
     int getWindowID() { return windowID; }
 
     bool winHasMenu() { return hasMenu; }
+    void refreshDoubleShotLayout(bool restoreBoth);
 
     void saveEnabled(bool enabled);
 

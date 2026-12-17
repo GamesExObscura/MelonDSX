@@ -2727,6 +2727,20 @@ void MainWindow::onChangeScreenSwap(bool checked)
     emit screenLayoutChange();
 }
 
+void MainWindow::refreshDoubleShotLayout(bool restoreBoth)
+{
+    const int sizing = windowCfg.GetInt("ScreenSizing");
+    // An old single-screen setting can mask the restored local bottom screen.
+    // Never flatten a deliberate multi-window configuration on disconnect.
+    if (restoreBoth && (sizing == screenSizing_TopOnly || sizing == screenSizing_BotOnly))
+    {
+        windowCfg.SetInt("ScreenSizing", screenSizing_Even);
+        if (hasMenu) actScreenSizing[screenSizing_Even]->setChecked(true);
+    }
+    emit screenLayoutChange();
+    update();
+}
+
 void MainWindow::onChangeScreenSizing(QAction* act)
 {
     int sizing = act->data().toInt();
